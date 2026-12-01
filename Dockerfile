@@ -1,5 +1,8 @@
 FROM node:20-slim
 
+# Instal git & ca-certificates untuk dependensi npm berbasis git (mis. libsignal dari Baileys)
+RUN apt-get update && apt-get install -y --no-install-recommends git ca-certificates && rm -rf /var/lib/apt/lists/*
+
 WORKDIR /app
 
 # Salin package.json dan install dependensi

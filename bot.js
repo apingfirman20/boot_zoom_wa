@@ -1622,7 +1622,17 @@ server.listen(PORT, '0.0.0.0', () => {
 // -----------------------------------------------------------------------------
 async function startBot() {
   const { state, saveCreds } = await useMultiFileAuthState(AUTH_FOLDER);
-  const { version, isLatest } = await fetchLatestBaileysVersion();
+  let version = [2, 3000, 1027934701];
+  let isLatest = false;
+  try {
+    const fetched = await fetchLatestBaileysVersion();
+    if (fetched?.version) {
+      version = fetched.version;
+      isLatest = fetched.isLatest;
+    }
+  } catch (verErr) {
+    console.warn('⚠️ Gagal mengambil versi terbaru Baileys, menggunakan versi fallback:', verErr.message);
+  }
 
   console.log(`\n🤖 Menjalankan WhatsApp Bot Zoom (Baileys v${version.join('.')}, isLatest: ${isLatest})...`);
 
@@ -2858,7 +2868,17 @@ async function startBot() {
   });
 }
 
-// Jalankan Bot
-startBot().catch((err) => {
-  console.error('Fatal Error saat menjalankan bot:', err);
+// Cegah proses bot mati mendadak akibat unhandled rejection dari library eksternal
+process.on('unhandledRejection', (reason) => {
+  console.error('⚠️ Unhandled Promise Rejection:', reason instanceof Error ? reason.message : reason);
 });
+
+// Jalankan Bot dengan auto-retry bila gagal inisialisasi awal
+function launchBotWithRetry() {
+  startBot().catch((err) => {
+    console.error('❌ Fatal Error saat menjalankan bot, mencoba ulang dalam 5 detik:', err.message || err);
+    setTimeout(launchBotWithRetry, 5000);
+  });
+}
+
+launchBotWithRetry();
