@@ -5,6 +5,8 @@ import makeWASocket, {
   DisconnectReason,
   useMultiFileAuthState,
   fetchLatestBaileysVersion,
+  fetchLatestWaWebVersion,
+  Browsers,
   downloadMediaMessage
 } from '@whiskeysockets/baileys';
 import qrcode from 'qrcode-terminal';
@@ -1620,28 +1622,44 @@ server.listen(PORT, '0.0.0.0', () => {
 // -----------------------------------------------------------------------------
 // 2. WHATSAPP BAILEYS BOT (SCAN QR DI TERMINAL)
 // -----------------------------------------------------------------------------
+let consecutive405Count = 0;
+
 async function startBot() {
   const { state, saveCreds } = await useMultiFileAuthState(AUTH_FOLDER);
-  let version = [2, 3000, 1027934701];
+  let version = [2, 3000, 1056633114];
   let isLatest = false;
   try {
-    const fetched = await fetchLatestBaileysVersion();
-    if (fetched?.version) {
-      version = fetched.version;
-      isLatest = fetched.isLatest;
+    const waWeb = await fetchLatestWaWebVersion();
+    if (waWeb?.version && Array.isArray(waWeb.version)) {
+      version = waWeb.version;
+      isLatest = Boolean(waWeb.isLatest);
+    } else {
+      const fetched = await fetchLatestBaileysVersion();
+      if (fetched?.version) {
+        version = fetched.version;
+        isLatest = fetched.isLatest;
+      }
     }
   } catch (verErr) {
-    console.warn('⚠️ Gagal mengambil versi terbaru Baileys, menggunakan versi fallback:', verErr.message);
+    try {
+      const fetched = await fetchLatestBaileysVersion();
+      if (fetched?.version) {
+        version = fetched.version;
+        isLatest = fetched.isLatest;
+      }
+    } catch (fallbackErr) {
+      console.warn('⚠️ Gagal mengambil versi terbaru WhatsApp Web, menggunakan versi fallback:', verErr.message);
+    }
   }
 
-  console.log(`\n🤖 Menjalankan WhatsApp Bot Zoom (Baileys v${version.join('.')}, isLatest: ${isLatest})...`);
+  console.log(`\n🤖 Menjalankan WhatsApp Bot Zoom (WA Web v${version.join('.')}, isLatest: ${isLatest})...`);
 
   const sock = makeWASocket({
     version,
     auth: state,
     logger: pino({ level: 'silent' }), // Log bersih tanpa spam Baileys
     printQRInTerminal: false,
-    browser: ['Bot Zoom AI', 'Chrome', '1.0.0']
+    browser: Browsers.ubuntu('Chrome')
   });
   globalSock = sock;
 
@@ -1653,6 +1671,7 @@ async function startBot() {
     const { connection, lastDisconnect, qr } = update;
 
     if (qr) {
+      consecutive405Count = 0;
       latestQr = qr;
       botStatus = 'waiting_qr';
       console.log('\n============================================================');
@@ -1675,9 +1694,25 @@ async function startBot() {
       const shouldReconnect = statusCode !== DisconnectReason.loggedOut;
       console.log(`⚠️ Koneksi terputus (Status: ${statusCode}). Reconnect: ${shouldReconnect}`);
 
+      if (statusCode === 405) {
+        consecutive405Count++;
+        if (consecutive405Count >= 3) {
+          console.log('🧹 Terjadi Status 405 berulang (3x), membersihkan sesi auth lama agar QR baru dapat dibuat...');
+          try {
+            fs.rmSync(AUTH_FOLDER, { recursive: true, force: true });
+          } catch (rmErr) {
+            console.error('Gagal membersihkan auth folder:', rmErr.message);
+          }
+          consecutive405Count = 0;
+        }
+      } else {
+        consecutive405Count = 0;
+      }
+
       if (shouldReconnect) {
-        console.log('🔄 Menghubungkan kembali dalam 3 detik...');
-        setTimeout(() => startBot(), 3000);
+        const retryDelayMs = statusCode === 405 ? 6000 : 3000;
+        console.log(`🔄 Menghubungkan kembali dalam ${retryDelayMs / 1000} detik...`);
+        setTimeout(() => launchBotWithRetry(), retryDelayMs);
       } else {
         console.log('❌ Sesi telah logout dari WhatsApp. Membersihkan sesi lama dan menyiapkan QR baru...');
         try {
@@ -1685,9 +1720,10 @@ async function startBot() {
         } catch (rmErr) {
           console.error('Gagal membersihkan auth folder:', rmErr.message);
         }
-        setTimeout(() => startBot(), 2000);
+        setTimeout(() => launchBotWithRetry(), 2000);
       }
     } else if (connection === 'open') {
+      consecutive405Count = 0;
       latestQr = null;
       botStatus = 'connected';
       connectedUser = sock?.user?.id ? sock.user.id.split(':')[0] : 'Aktif';
