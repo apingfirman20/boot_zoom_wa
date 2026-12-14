@@ -1052,3 +1052,90 @@ export function parseLiveStatusCommand(messageText) {
   };
 }
 
+/**
+ * Parsing pertanyaan fleksibel seputar meeting aktif (bekerja 100% tanpa perlu Gemini AI):
+ * - Siapa yang buat rapat jam X / rapat sekarang ("siapa yang buat zoom jam 10?", "jam 13 itu siapa yang buat?")
+ * - Apakah rapat sedang direkam atau belum ("udah direkam belum?", "posisinya udah merekam atau belum?")
+ * - Minta kirim ulang link meeting yang sudah dibuat ("kirim linknya lagi", "mana link zoom jam 10?", "share ulang link b15m")
+ *
+ * @param {string} messageText
+ * @returns {{
+ *   isFlexibleQuery: boolean,
+ *   asksCreator: boolean,
+ *   asksRecordingStatus: boolean,
+ *   asksResendLink: boolean,
+ *   targetHour: number|null,
+ *   targetTopic: string|null,
+ *   meetingId: string|null
+ * }|null}
+ */
+export function parseFlexibleMeetingQuery(messageText) {
+  if (!messageText || typeof messageText !== 'string') return null;
+  const text = messageText.trim();
+  const lower = text.toLowerCase();
+
+  // Jangan bentrok dengan perintah aksi yang lebih spesifik
+  if (
+    parseSummaryCommand(text) ||
+    parseCancelCommand(text) ||
+    parseEditCommand(text) ||
+    parseListCommand(text) ||
+    parseEmptySlotsCommand(text) ||
+    parseFreeZoomCommand(text) ||
+    parseLiveRecordCommand(text) ||
+    parseEndMeetingCommand(text) ||
+    parseUpdateActionItemCommand(text) ||
+    parseLiveStatusCommand(text)
+  ) {
+    return null;
+  }
+
+  // Jangan ambil alih perintah membuat meeting baru (kecuali permintaan "kirim link lagi" / "mana linknya")
+  const looksLikeCreateNew = /\b(?:buat(?:kan)?|buatin|bikin(?:in)?|jadwal(?:kan|in)?|pesan|booking)\s+(?:(?:aku|saya|kami|kita)\s+)?(?:link\s+)?(?:zoom|gmeet|google\s*meet|meet|meeting|miting)\b/i.test(lower);
+  if (looksLikeCreateNew) {
+    return null;
+  }
+
+  const asksCreator = /\b(?:siapa\s+(?:yang\s+)?(?:buat|bikin|pesan|booking|jadwal(?:kan|in)?|punya)|pembuat(?:nya)?\s+siapa|buatan\s+siapa|yang\s+(?:buat|bikin)\s+siapa)\b/i.test(lower);
+  const asksRecordingStatus = /\b(?:(?:udah|sudah|lagi|sedang|apakah|posisi(?:nya)?)\s+.*?(?:rekam|direkam|merekam|record(?:ing)?)|(?:rekam(?:an)?|record(?:ing)?)\s+(?:udah|sudah)\s+(?:aktif|jalan|nyala|belum|blm)|(?:direkam|merekam)\s+(?:atau\s+)?(?:belum|blm|gak|nggak|tidak))\b/i.test(lower);
+  const asksResendLink = /\b(?:kirim(?:kan)?|share|bagi(?:kan)?|kasih|minta|mana)\s+(?:ulang\s+)?(?:link(?:nya)?|tautan(?:nya)?)\b/i.test(lower) ||
+                         /\b(?:link(?:nya)?|tautan(?:nya)?)\s+(?:lagi|dong|mana|tadi|yang\s+tadi|jam\s+\d)\b/i.test(lower);
+
+  if (!asksCreator && !asksRecordingStatus && !asksResendLink) {
+    return null;
+  }
+
+  // Ekstrak ID meeting jika disebut
+  const idMatch = text.match(/\b(\d{9,11})\b/);
+  const meetingId = idMatch ? idMatch[1] : null;
+
+  // Ekstrak jam jika disebut (mis. "jam 13", "jam 10.30", "jam 2 siang")
+  let targetHour = null;
+  const timeMatch = lower.match(/(?:jam|pukul)\s*(\d{1,2})(?:[.:](\d{2}))?(?:\s*(pagi|siang|sore|malam|subuh))?/i);
+  if (timeMatch) {
+    targetHour = normalizeHour(parseInt(timeMatch[1], 10), timeMatch[3]);
+  }
+
+  // Ekstrak kata kunci topik jika disebut (mis. "link b15m", "link zoom finance", "rapat sots")
+  let targetTopic = null;
+  if (/\bb\s*-?15\s*m\b/i.test(lower)) {
+    targetTopic = 'b15m';
+  } else {
+    const topicHint = text.match(/\b(?:link|tautan|zoom|gmeet|meet|meeting|rapat)\s+(?:yang\s+)?(?:untuk\s+|tim\s+|topik\s+)?([a-zA-Z0-9_-]{3,25})\b/i);
+    const stopWords = new Set(['nya', 'lagi', 'ulang', 'dong', 'mana', 'tadi', 'sekarang', 'hari', 'ini', 'besok', 'jam', 'pukul', 'udah', 'sudah', 'belum', 'blm', 'aktif', 'direkam', 'merekam', 'rekam', 'siapa', 'yang', 'buat', 'bikin', 'zoom', 'gmeet', 'meet', 'meeting', 'rapat']);
+    if (topicHint && topicHint[1] && !stopWords.has(topicHint[1].toLowerCase())) {
+      targetTopic = topicHint[1].trim();
+    }
+  }
+
+  return {
+    isFlexibleQuery: true,
+    asksCreator,
+    asksRecordingStatus,
+    asksResendLink,
+    targetHour,
+    targetTopic,
+    meetingId
+  };
+}
+

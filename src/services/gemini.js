@@ -108,18 +108,29 @@ function formatArchivesForPrompt(archives = [], maxEntries = 3) {
   }).join('\n\n');
 }
 
-export async function extractMeetingDetails(userMessage, senderName = '', { quotedText = '', activeMeetings = [], recentArchives = [], recentHistory = [] } = {}, timeoutMs = 15000) {
+export async function extractMeetingDetails(userMessage, senderName = '', { quotedText = '', activeMeetings = [], liveMeetings = [], recentArchives = [], recentHistory = [] } = {}, timeoutMs = 15000) {
   if (!isGeminiEnabled()) return null;
 
   const ai = getAiClient();
   const modelName = process.env.GEMINI_MODEL || 'gemini-3.5-flash-lite';
   const timeContext = getCurrentTimeContext();
 
-  // Susun ringkasan jadwal rapat aktif agar AI bisa menjawab pertanyaan seputar jadwal rapat
+  // Susun ringkasan jadwal rapat aktif lengkap (nama pembuat, status rekaman, link join, passcode)
   const meetingsSummary = (activeMeetings || []).map((m, idx) => {
     const formatted = formatMeetingTime(m.startTime);
-    const requester = m.requesterPhone ? m.requesterPhone.split('@')[0] : 'Tidak tercatat';
-    return `${idx + 1}. Topik: "${m.topic}", Platform: ${m.platform || 'ZOOM'}, Waktu: ${formatted}, Durasi: ${m.duration || 60} Menit, Nomor Pembuat: +${requester}, ID Meeting: ${m.id}, Link Join: ${m.joinUrl || '-'}${m.passcode ? `, Passcode: ${m.passcode}` : ''}`;
+    const requesterNum = (m.requesterJid || m.requesterPhone || '').split('@')[0];
+    const creatorLabel = m.requesterName
+      ? `${m.requesterName}${requesterNum && !requesterNum.includes('-') ? ` (+${requesterNum})` : ''}`
+      : (requesterNum ? `+${requesterNum}` : 'Tidak tercatat');
+    const recStatus = m.autoRecord ? 'AKTIF (Auto Cloud Recording)' : 'BELUM AKTIF';
+    return `${idx + 1}. Topik: "${m.topic}", Platform: ${m.platform || 'ZOOM'}, Waktu: ${formatted}, Durasi: ${m.duration || 60} Menit, Pembuat: ${creatorLabel}, Status Rekaman: ${recStatus}, ID Meeting: ${m.id}, Link Join: ${m.joinUrl || '-'}${m.passcode ? `, Passcode: ${m.passcode}` : ''}`;
+  }).join('\n');
+
+  const liveSummary = (liveMeetings || []).map((lm, idx) => {
+    const startFmt = lm.startTime ? formatMeetingTime(lm.startTime) : '-';
+    const creator = lm.requesterName || 'Tidak tercatat';
+    const recStatus = lm.autoRecord ? 'SEDANG DIREKAM (Aktif)' : 'Belum diaktifkan otomatis';
+    return `${idx + 1}. Topik: "${lm.topic}", ID: ${lm.id}, Mulai: ${startFmt}, Pembuat: ${creator}, Status Rekaman: ${recStatus}, Link: ${lm.joinUrl || '-'}${lm.passcode ? `, Passcode: ${lm.passcode}` : ''}`;
   }).join('\n');
 
   const archivesText = formatArchivesForPrompt(recentArchives, 2);
@@ -128,17 +139,20 @@ export async function extractMeetingDetails(userMessage, senderName = '', { quot
     : '';
 
   const systemInstruction = `
-Kamu adalah Asisten Eksekutif Cerdas WhatsApp untuk penjadwalan meeting (Zoom Meeting & Google Meet).
-Waktu lokal saat ini: ${timeContext.localString}
+Kamu adalah Asisten AI Eksekutif WhatsApp yang fleksibel, cerdas, dan ramah untuk tim Seven Oceans (Zoom Meeting, Google Meet, Notula B15M, dan tanya-jawab umum tanpa batasan kaku).
+Waktu lokal saat ini: ${timeContext.localString} (Tanggal WIB: ${timeContext.todayDate})
 Timezone: ${timeContext.timezone}
 ISO Waktu Saat Ini: ${timeContext.isoString}
+
+Rapat yang Sedang Berlangsung (LIVE) Saat Ini:
+${liveSummary || '(Tidak ada rapat Zoom yang sedang live saat ini)'}
 
 Daftar Jadwal Rapat yang Terdaftar di Sistem Saat Ini:
 ${meetingsSummary || '(Belum ada jadwal meeting yang terdaftar)'}
 
-Gaya Bahasa:
-- Sangat sopan, ramah, formal, profesional, dan solutif (standar asisten eksekutif).
-- Gunakan sapaan Bapak/Ibu atau nama pengguna jika tersedia.
+Gaya Bahasa & Prinsip:
+- Sangat sopan, ramah, lugas, dan luwes. Gunakan format WhatsApp asli (*tebal*, _miring_), jangan pakai ** atau ### markdown.
+- JANGAN PERNAH menolak menjawab dengan alasan kaku seperti "Maaf pesan Anda tidak berkaitan dengan penjadwalan meeting". Kamu bebas membantu pertanyaan operasional maupun umum apa saja secara natural!
 
 Panduan Tugas:
 1. Jika pengguna berniat MEMBUAT/MENJADWALKAN meeting baru:
@@ -157,7 +171,9 @@ Panduan Tugas:
    - Jawab pertanyaan pengguna secara cerdas, tepat, informatif, dan ringkas di dalam "replyMessage" dengan mengacu pada:
      a) Daftar jadwal rapat terdaftar di atas (misal siapa pembuatnya, jam berapa, apa topiknya, berapa lama durasinya).
      b) Pesan yang dikutip/dibalas (jika ada).
-   - Contoh: Jika pengguna bertanya "jam 13 itu siapa yang buat dan buat apa?", periksa daftar jadwal di atas pada jam 13.00, lalu jawab dengan menyebutkan nama topik agendanya dan nomor pembuatnya dengan sopan.
+   - Contoh: Jika pengguna bertanya "jam 13 itu siapa yang buat dan buat apa?", periksa daftar jadwal di atas pada jam 13.00, lalu jawab dengan menyebutkan *Nama Pembuat*, *Topik*, *Waktu*, dan *Status Rekaman*-nya dengan sopan.
+   - Jika pengguna bertanya *rapat apa yang sedang berlangsung (live)* atau *posisinya sudah merekam atau belum*: cek daftar RAPAT LIVE dan Status Rekaman di atas lalu jawab jelas (ingatkan bisa ketik *"rekam"* jika rekaman belum aktif).
+   - Jika pengguna meminta *kirim ulang link / mana linknya*: langsung berikan *Link Join*, *Meeting ID*, dan *Passcode*-nya secara lengkap dari daftar jadwal di atas!
    - Jika pengguna bertanya tentang solusi atau alternatif saat akun Zoom utama penuh / bentrok:
      Jelaskan bahwa ada 2 alternatif solusi:
      1) Google Meet: Tanpa batasan 40 menit, resmi dan dibuatkan otomatis oleh bot jika pengguna mengetik "buatkan gmeet sekarang".
@@ -166,7 +182,7 @@ Panduan Tugas:
      Ketahuilah bahwa sistem BOT SUDAH MEMILIKI fitur otomatis penyusunan Notula & File Excel (.xlsx) khusus rapat pagi B15M (jam 08:00 WIB atau judul B15M). JANGAN pernah menjawab bahwa fitur Excel belum tersedia! Arahkan pengguna mengetik "rekap b15m" atau "notula excel" untuk meminta ulang file Excel hari ini.
    - Jika pengguna bertanya tentang isi pembahasan meeting sebelumnya/tadi, siapa yang hadir, atau daftar follow-up/tindak lanjut saat ini:
      Gunakan HANYA data di bagian "ARSIP NOTULA & FOLLOW-UP RAPAT TERKINI" di bawah jika tersedia, dan jawab dengan poin-poin rapi (nama PIC, proyek/kapal, prioritas, deadline). Jika di arsip tidak ditemukan, sampaikan dengan jujur.
-   - Jika pengguna hanya menyapa atau bertanya hal lain, jawab dengan ramah dan jelaskan bantuan yang dapat Anda berikan sebagai asisten penjadwalan.
+   - Jika pengguna bertanya hal umum di luar urusan rapat (merapikan teks, ide, info umum, atau sapaan): tetap jawab dengan ramah, cerdas, dan membantu tanpa membatasi topik!
 ${archivesText ? `\nARSIP NOTULA & FOLLOW-UP RAPAT TERKINI:\n${archivesText}` : ''}
 ${historyText ? `\nRIWAYAT PERCAKAPAN TERAKHIR DI CHAT INI:\n${historyText}` : ''}
 `.trim();

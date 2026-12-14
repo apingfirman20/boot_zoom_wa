@@ -24,7 +24,8 @@ import {
   parseFreeZoomCommand,
   parseMeetingQaCommand,
   parseUpdateActionItemCommand,
-  parseLiveStatusCommand
+  parseLiveStatusCommand,
+  parseFlexibleMeetingQuery
 } from './src/utils/parser.js';
 import {
   createZoomMeeting,
@@ -1366,7 +1367,10 @@ async function pollMorningB15MAutoSchedule() {
       passcode: meeting.passcode,
       autoRecord: true,
       requesterPhone: targetPhone,
+      requesterName: 'Bot Otomatis (B15M)',
+      requesterJid: targetPhone,
       recordRequesterPhone: targetPhone,
+      recordRequesterName: 'Bot Otomatis (B15M)',
       reminderSent: true
     });
 
@@ -2070,14 +2074,15 @@ async function startBot() {
       // Proteksi Grup: Di dalam grup WhatsApp, abaikan obrolan biasa yang BUKAN tentang meeting/jadwal/slot kosong
       // jika bot tidak di-tag/di-mention langsung oleh anggota grup (mencegah bot ikut-ikutan obrolan lain)
       if (isGroup && !isBotMentioned && !isVoiceNote && !isQuotedBot) {
-        const hasMeetingContext = /(?:zoom|gmeet|google\s+meet|\bmeet\b|meeting|miting|jadwal|rapat|kosong|slot|b15m|b\s*15m|rekap|notula|notulan|notulensi|follow\s*-?\s*up|tindak\s*lanjut|update|progres|progress|gratis|cadangan|free)/i.test(cleanText) ||
+        const hasMeetingContext = /(?:zoom|gmeet|google\s+meet|\bmeet\b|meeting|miting|jadwal|rapat|kosong|slot|b15m|b\s*15m|rekap|notula|notulan|notulensi|follow\s*-?\s*up|tindak\s*lanjut|update|progres|progress|gratis|cadangan|free|rekam|merekam|direkam)/i.test(cleanText) ||
                                   /^[!/#]/.test(cleanText) ||
                                   Boolean(parseEmptySlotsCommand(cleanText)) ||
                                   Boolean(parseFreeZoomCommand(cleanText)) ||
                                   Boolean(parseSummaryCommand(cleanText)) ||
                                   Boolean(parseMeetingQaCommand(cleanText)) ||
                                   Boolean(parseUpdateActionItemCommand(cleanText)) ||
-                                  Boolean(parseLiveStatusCommand(cleanText));
+                                  Boolean(parseLiveStatusCommand(cleanText)) ||
+                                  Boolean(parseFlexibleMeetingQuery(cleanText));
         if (!hasMeetingContext) {
           continue; // Lewati obrolan biasa antar anggota grup agar bot tidak ikut-ikutan
         }
@@ -2102,6 +2107,17 @@ async function startBot() {
         messageText.startsWith('Maaf Pak/Bu, terjadi kendala') ||
         messageText.startsWith('Maaf Pak/Bu, tidak ditemukan')
       ) {
+        continue;
+      }
+
+      // -----------------------------------------------------------------------
+      // 0. PERINTAH CEK ID GRUP / CHAT (!groupid / !chatid)
+      // -----------------------------------------------------------------------
+      if (/^[!/#](?:groupid|chatid|jid)\b/i.test(cleanText)) {
+        await sock.readMessages([msg.key]);
+        await sock.sendMessage(remoteJid, {
+          text: `🆔 *ID Chat / Grup Ini:*\n\`${remoteJid}\`\n\n_Salin kode di atas untuk variabel \`B15M_GROUP_JID\` di Railway jika ingin notifikasi/auto-jadwal B15M masuk ke chat ini._`
+        }, { quoted: msg });
         continue;
       }
 
@@ -2413,10 +2429,11 @@ async function startBot() {
           // Nyalakan rekaman via Zoom API
           await startLiveMeetingRecording(liveMeeting.id);
 
-          // Update database jadwal lokal dengan nomor yang meminta rekam
+          // Update database jadwal lokal dengan nomor & nama yang meminta rekam
           updateMeetingRecording(liveMeeting.id, {
             autoRecord: true,
-            recordRequesterPhone: remoteJid
+            recordRequesterPhone: remoteJid,
+            recordRequesterName: senderName
           });
 
           const replyLive = [
@@ -2825,19 +2842,29 @@ async function startBot() {
 
           if (liveMeetings.length > 0) {
             const lm = liveMeetings[0];
+            const tracked = getScheduledMeetingById(lm.id);
             const startFormatted = lm.startTime ? formatMeetingTime(lm.startTime) : '-';
             let runningMins = 0;
             if (lm.startTime) {
               const diff = Date.now() - parseToDate(lm.startTime).getTime();
               if (diff > 0) runningMins = Math.round(diff / 60000);
             }
+            const creatorName = tracked?.requesterName || (tracked?.requesterJid ? `+${tracked.requesterJid.split('@')[0]}` : 'Tidak tercatat (dibuat langsung di Zoom)');
+            const recStatusText = tracked?.autoRecord
+              ? '🔴 *Aktif / Sedang Direkam (Cloud Recording)*'
+              : '⚪ *Belum Diaktifkan Otomatis* _(ketik *"rekam"* untuk mulai merekam sekarang)_';
+
             const replyLiveStatus = [
               `🔴 *STATUS AKUN ZOOM UTAMA: SEDANG DIPAKAI (LIVE)*`,
               ``,
               `📌 *Topik Rapat:* ${lm.topic}`,
+              `👤 *Pembuat Rapat:* ${creatorName}`,
               `🆔 *Meeting ID:* ${lm.id}`,
               `🗓️ *Mulai Sejak:* ${startFormatted}`,
               runningMins > 0 ? `⏱️ *Durasi Berjalan:* ~${runningMins} Menit` : null,
+              `📹 *Status Perekaman:* ${recStatusText}`,
+              tracked?.joinUrl ? `🔗 *Tautan Zoom:* ${tracked.joinUrl}` : null,
+              tracked?.passcode ? `🔑 *Passcode:* ${tracked.passcode}` : null,
               ``,
               `💡 _Jika ingin mengadakan rapat lain secara bersamaan sekarang, Anda dapat menggunakan:_`,
               `1️⃣ *Google Meet* (ketik: _"buatkan gmeet sekarang"_)`,
@@ -2845,15 +2872,21 @@ async function startBot() {
             ].filter(Boolean).join('\n');
             await sock.sendMessage(remoteJid, { text: replyLiveStatus }, { quoted: msg });
           } else if (localLive && localLive.platform !== 'GMEET') {
+            const creatorName = localLive.requesterName || (localLive.requesterJid ? `+${localLive.requesterJid.split('@')[0]}` : 'Tidak tercatat');
+            const recStatusText = localLive.autoRecord ? '🔴 *Aktif (Auto Cloud Recording)*' : '⚪ *Belum Aktif*';
             const replyScheduledNow = [
               `🟡 *STATUS AKUN ZOOM UTAMA: TERJADWAL SAAT INI (BELUM ADA HOST/PESERTA LIVE)*`,
               ``,
               `📌 *Agenda Terjadwal:* ${localLive.topic}`,
+              `👤 *Pembuat Rapat:* ${creatorName}`,
               `🗓️ *Waktu:* ${formatMeetingTime(localLive.startTime)}`,
               `🆔 *Meeting ID:* ${localLive.id}`,
+              `📹 *Status Perekaman:* ${recStatusText}`,
+              localLive.joinUrl ? `🔗 *Tautan Zoom:* ${localLive.joinUrl}` : null,
+              localLive.passcode ? `🔑 *Passcode:* ${localLive.passcode}` : null,
               ``,
               `_Di server Zoom belum terdeteksi peserta yang masuk, namun jam ini sudah dibooking untuk agenda di atas._`
-            ].join('\n');
+            ].filter(Boolean).join('\n');
             await sock.sendMessage(remoteJid, { text: replyScheduledNow }, { quoted: msg });
           } else {
             const replyIdle = [
@@ -2866,6 +2899,99 @@ async function startBot() {
           }
         } catch (liveStErr) {
           console.error('❌ Error mengecek status live Zoom:', liveStErr.message);
+        }
+        continue;
+      }
+
+      // -----------------------------------------------------------------------
+      // F5. PERTANYAAN FLEKSIBEL TANPA BATASAN AI: SIAPA PEMBUAT, STATUS REKAM, & KIRIM ULANG LINK
+      // (Bekerja 100% langsung meskipun Gemini AI tidak aktif / sedang limit)
+      // -----------------------------------------------------------------------
+      const flexCmd = parseFlexibleMeetingQuery(cleanText);
+      if (flexCmd) {
+        console.log(`\n🔎 [Pertanyaan Fleksibel Meeting] Dari: ${senderName} (${remoteJid}): "${cleanText}"`, JSON.stringify(flexCmd));
+        try {
+          await sock.readMessages([msg.key]);
+          const activeList = getActiveMeetings();
+          let liveList = [];
+          try {
+            liveList = await getLiveZoomMeetings();
+          } catch (e) {}
+
+          // Cari rapat yang paling cocok berdasarkan ID, jam, topik, atau rapat yang sedang live/terdekat
+          let target = null;
+          let isCurrentlyLive = false;
+
+          if (flexCmd.meetingId) {
+            target = activeList.find(m => String(m.id).includes(flexCmd.meetingId)) ||
+                     liveList.find(lm => String(lm.id).includes(flexCmd.meetingId));
+          }
+          if (!target && flexCmd.targetHour !== null) {
+            target = activeList.find(m => {
+              const p = getDatePartsInTimezone(m.startTime, process.env.DEFAULT_TIMEZONE || 'Asia/Jakarta');
+              return p.hour === flexCmd.targetHour ||
+                     (flexCmd.targetHour > 12 && p.hour === flexCmd.targetHour - 12) ||
+                     (flexCmd.targetHour <= 12 && p.hour === flexCmd.targetHour + 12);
+            });
+          }
+          if (!target && flexCmd.targetTopic) {
+            const kw = flexCmd.targetTopic.toLowerCase();
+            target = activeList.find(m => (m.topic || '').toLowerCase().includes(kw)) ||
+                     liveList.find(lm => (lm.topic || '').toLowerCase().includes(kw));
+          }
+          if (!target && liveList.length > 0) {
+            const lm = liveList[0];
+            target = getScheduledMeetingById(lm.id) || {
+              id: lm.id,
+              platform: 'ZOOM',
+              topic: lm.topic,
+              startTime: lm.startTime,
+              autoRecord: false
+            };
+            isCurrentlyLive = true;
+          }
+          if (!target) {
+            target = getCurrentLiveMeeting() || activeList[activeList.length - 1] || null;
+          }
+          if (target && liveList.some(lm => String(lm.id) === String(target.id))) {
+            isCurrentlyLive = true;
+          }
+
+          if (!target) {
+            await sock.sendMessage(remoteJid, {
+              text: `Mohon maaf Bapak/Ibu, saat ini tidak ditemukan jadwal atau rapat aktif yang cocok di sistem.\nKetik *cek jadwal zoom* untuk melihat daftar agenda yang terdaftar.`
+            }, { quoted: msg });
+            continue;
+          }
+
+          const creatorName = target.requesterName ||
+            (target.requesterJid && !String(target.requesterJid).endsWith('@g.us') ? `+${String(target.requesterJid).split('@')[0]}` : null) ||
+            (target.requesterPhone && !String(target.requesterPhone).endsWith('@g.us') ? `+${String(target.requesterPhone).split('@')[0]}` : 'Tidak tercatat (dibuat langsung di Zoom/Grup)');
+          const platformName = target.platform === 'GMEET' ? 'Google Meet' : 'Zoom Meeting';
+          const recText = target.autoRecord
+            ? '🔴 *Aktif (Auto Cloud Recording)*'
+            : '⚪ *Belum Aktif* _(ketik *"rekam"* saat rapat berjalan untuk mulai merekam)_';
+
+          const lines = [
+            flexCmd.asksResendLink
+              ? `🔗 *INFORMASI & TAUTAN ${platformName.toUpperCase()}*`
+              : `📋 *DETAIL STATUS RAPAT ${platformName.toUpperCase()}*`,
+            ``,
+            `📌 *Topik:* ${target.topic || platformName}`,
+            `👤 *Pembuat Rapat:* ${creatorName}`,
+            `🗓️ *Waktu:* ${formatMeetingTime(target.startTime)}`,
+            `📡 *Status Ruang:* ${isCurrentlyLive ? '🔴 Sedang Berlangsung (LIVE)' : '📅 Terjadwal'}`,
+            `📹 *Status Perekaman:* ${recText}`,
+            `🆔 *Meeting ID:* ${target.id}`,
+            target.passcode ? `🔑 *Passcode:* ${target.passcode}` : null,
+            target.joinUrl ? `🔗 *Tautan Join:*\n${target.joinUrl}` : `_Tautan join tidak tersimpan (rapat dibuat manual di aplikasi Zoom)._`
+          ].filter(Boolean);
+
+          await sock.sendMessage(remoteJid, { text: lines.join('\n') }, { quoted: msg });
+          recordChatTurn(remoteJid, 'user', senderName, cleanText);
+          recordChatTurn(remoteJid, 'bot', 'Bot', lines.join('\n'));
+        } catch (flexErr) {
+          console.error('❌ Error memproses pertanyaan fleksibel:', flexErr.message);
         }
         continue;
       }
@@ -2943,9 +3069,25 @@ async function startBot() {
               });
             }
 
+            let liveEnriched = [];
+            try {
+              const liveRaw = await getLiveZoomMeetings();
+              liveEnriched = liveRaw.map(lm => {
+                const tracked = getScheduledMeetingById(lm.id);
+                return {
+                  ...lm,
+                  requesterName: tracked?.requesterName || '',
+                  autoRecord: Boolean(tracked?.autoRecord),
+                  joinUrl: tracked?.joinUrl || '',
+                  passcode: tracked?.passcode || ''
+                };
+              });
+            } catch (e) {}
+
             const aiRes = await extractMeetingDetails(cleanText, senderName, {
               quotedText,
               activeMeetings: getActiveMeetings(),
+              liveMeetings: liveEnriched,
               recentArchives: archives,
               recentHistory: chatTurnHistory.get(remoteJid) || []
             });
@@ -3028,7 +3170,10 @@ async function startBot() {
               passcode: '',
               autoRecord: meeting.autoRecord,
               requesterPhone: remoteJid,
-              recordRequesterPhone: remoteJid
+              requesterName: senderName,
+              requesterJid: msg.key.participant || remoteJid,
+              recordRequesterPhone: remoteJid,
+              recordRequesterName: senderName
             });
 
             const formattedTime = formatMeetingTime(command.startTime);
@@ -3088,7 +3233,10 @@ async function startBot() {
             passcode: meeting.passcode,
             autoRecord: command.autoRecord,
             requesterPhone: remoteJid,
-            recordRequesterPhone: remoteJid
+            requesterName: senderName,
+            requesterJid: msg.key.participant || remoteJid,
+            recordRequesterPhone: remoteJid,
+            recordRequesterName: senderName
           });
 
           const formattedTime = formatMeetingTime(command.startTime);
