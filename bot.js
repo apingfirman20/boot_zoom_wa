@@ -1725,6 +1725,30 @@ const server = http.createServer(async (req, res) => {
     }));
   }
 
+  // API Daftar Semua Grup WhatsApp yang Diikuti Bot (tanpa perlu chat di grup)
+  if (req.url === '/api/groups' || req.url.startsWith('/api/groups?')) {
+    try {
+      if (!globalSock || botStatus !== 'connected') {
+        res.writeHead(503, { 'Content-Type': 'application/json; charset=utf-8' });
+        return res.end(JSON.stringify({ error: 'Bot WhatsApp belum terhubung.' }));
+      }
+      const groupsObj = await globalSock.groupFetchAllParticipating();
+      const groups = Object.values(groupsObj || {})
+        .map(g => ({
+          name: g.subject || '(Tanpa Nama)',
+          jid: g.id,
+          participantsCount: Array.isArray(g.participants) ? g.participants.length : 0
+        }))
+        .sort((a, b) => a.name.localeCompare(b.name));
+
+      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+      return res.end(JSON.stringify({ total: groups.length, groups }, null, 2));
+    } catch (err) {
+      res.writeHead(500, { 'Content-Type': 'application/json; charset=utf-8' });
+      return res.end(JSON.stringify({ error: err.message }));
+    }
+  }
+
   // API Cek Notula & Rekap Meeting Terakhir (JSON)
   if (req.url.startsWith('/api/latest-summary')) {
     try {
@@ -2113,13 +2137,47 @@ async function startBot() {
       }
 
       // -----------------------------------------------------------------------
-      // 0. PERINTAH CEK ID GRUP / CHAT (!groupid / !chatid)
+      // 0. PERINTAH CEK ID GRUP / CHAT (!groupid / !chatid / !listgrup)
       // -----------------------------------------------------------------------
       if (/^[!/#](?:groupid|chatid|jid)\b/i.test(cleanText)) {
         await sock.readMessages([msg.key]);
         await sock.sendMessage(remoteJid, {
           text: `🆔 *ID Chat / Grup Ini:*\n\`${remoteJid}\`\n\n_Salin kode di atas untuk variabel \`B15M_GROUP_JID\` di Railway jika ingin notifikasi/auto-jadwal B15M masuk ke chat ini._`
         }, { quoted: msg });
+        continue;
+      }
+
+      if (/^[!/#](?:listgrup|listgroup|groups|daftargrup)\b/i.test(cleanText)) {
+        await sock.readMessages([msg.key]);
+        try {
+          const groupsObj = await sock.groupFetchAllParticipating();
+          const groups = Object.values(groupsObj || {})
+            .map(g => ({
+              name: g.subject || '(Tanpa Nama)',
+              jid: g.id,
+              count: Array.isArray(g.participants) ? g.participants.length : 0
+            }))
+            .sort((a, b) => a.name.localeCompare(b.name));
+
+          if (groups.length === 0) {
+            await sock.sendMessage(remoteJid, { text: `Belum ada grup WhatsApp yang diikuti akun bot ini.` }, { quoted: msg });
+          } else {
+            const lines = [
+              `📋 *DAFTAR SEMUA GRUP WHATSAPP (${groups.length} Grup)*`,
+              `_Diambil langsung tanpa mengirim pesan ke grup mana pun:_`,
+              ``
+            ];
+            groups.forEach((g, idx) => {
+              lines.push(`${idx + 1}. *${g.name}* (${g.count} anggota)`);
+              lines.push(`   🆔 \`${g.jid}\``);
+            });
+            lines.push(``);
+            lines.push(`_Salin ID yang diinginkan ke variabel \`B15M_GROUP_JID\` di Railway._`);
+            await sock.sendMessage(remoteJid, { text: lines.join('\n') }, { quoted: msg });
+          }
+        } catch (grpErr) {
+          await sock.sendMessage(remoteJid, { text: `Maaf Pak/Bu, gagal mengambil daftar grup: ${grpErr.message}` }, { quoted: msg });
+        }
         continue;
       }
 
