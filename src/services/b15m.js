@@ -119,6 +119,33 @@ export function formatB15MSheetName(dateInput = new Date()) {
 }
 
 /**
+ * Menyusun daftar bersih nama / nickname peserta yang benar-benar bergabung di Zoom
+ * (tanpa duplikat, mempertahankan urutan masuk).
+ */
+export function formatZoomParticipantList(actualParticipants = []) {
+  const seen = new Set();
+  const names = [];
+
+  for (const p of (actualParticipants || [])) {
+    const rawName = typeof p === 'string' ? p : (p?.name || p?.user_name || '');
+    const clean = String(rawName || '').trim();
+    if (!clean) continue;
+    const key = clean.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    names.push(clean);
+  }
+
+  return {
+    count: names.length,
+    names,
+    formattedText: names.length > 0
+      ? names.map((n, idx) => `${idx + 1}. ${n}`).join(', ')
+      : 'Belum ada data peserta Zoom yang tercatat.'
+  };
+}
+
+/**
  * Alias pencocokan nama peserta Zoom dengan nama resmi di B15M_ROSTER.
  */
 const B15M_NAME_ALIASES = {
@@ -523,35 +550,44 @@ function populateB15MWorksheet(ws, {
   setCellStyle('H4', { val: 'Sifat Rapat', bold: true, color: navyDark, fill: lightBg, hAlign: 'left' });
   setCellStyle('I4', { val: 'Internal Operasional', fill: lightBg, hAlign: 'left' });
 
-  // Row 5: Section Daftar Hadir
+  // Row 5: Section Daftar Hadir Peserta Zoom (Nama / Nickname Aktual di Zoom)
+  const participantInfo = formatZoomParticipantList(actualParticipants);
   ws.getRow(5).height = 22;
   ws.mergeCells('B5:I5');
-  setCellStyle('B5', { val: 'Daftar Hadir & Absensi Tim', sz: 10, bold: true, color: navyDark, fill: headerCardBg, hAlign: 'left' });
+  setCellStyle('B5', {
+    val: `Daftar Hadir Peserta Zoom (${participantInfo.count} Peserta)`,
+    sz: 10,
+    bold: true,
+    color: navyDark,
+    fill: headerCardBg,
+    hAlign: 'left'
+  });
 
-  // Rows 6-11: Divisi Absensi
-  const attendance = mapB15MAttendance(actualParticipants);
-  const divRows = [
-    { row: 6, code: 'SSS' },
-    { row: 7, code: 'SOSM' },
-    { row: 8, code: 'SOPAL' },
-    { row: 9, code: 'PBS' },
-    { row: 10, code: 'SOTS' },
-    { row: 11, code: 'Corporate' }
-  ];
-
-  for (const item of divRows) {
-    ws.getRow(item.row).height = 24;
-    setCellStyle(`B${item.row}`, { val: item.code, sz: 9, bold: true, color: navyDark, fill: 'FFF9FBFC', hAlign: 'left' });
-    ws.mergeCells(`C${item.row}:I${item.row}`);
-    setCellStyle(`C${item.row}`, {
-      val: attendance[item.code] || '',
-      sz: 9,
-      color: 'FF333333',
-      fill: 'FFF9FBFC',
-      hAlign: 'left',
-      wrap: true
-    });
+  // Rows 6-11: Daftar Nama / Nickname Peserta Zoom Aktual
+  for (let r = 6; r <= 11; r++) {
+    ws.getRow(r).height = 22;
   }
+  ws.mergeCells('B6:B11');
+  setCellStyle('B6', {
+    val: `Peserta Zoom\n(${participantInfo.count} Orang)`,
+    sz: 9,
+    bold: true,
+    color: navyDark,
+    fill: 'FFF9FBFC',
+    hAlign: 'center',
+    vAlign: 'middle',
+    wrap: true
+  });
+  ws.mergeCells('C6:I11');
+  setCellStyle('C6', {
+    val: participantInfo.formattedText,
+    sz: 9,
+    color: 'FF333333',
+    fill: 'FFF9FBFC',
+    hAlign: 'left',
+    vAlign: 'top',
+    wrap: true
+  });
 
   // Row 13-16: Summary KPI Cards
   const totalItems = actionItems.length;
@@ -784,7 +820,7 @@ export function generateB15MCSV({
   actionItems = [],
   actualParticipants = []
 }) {
-  const attendance = mapB15MAttendance(actualParticipants);
+  const participantInfo = formatZoomParticipantList(actualParticipants);
   const totalItems = actionItems.length;
   const urgentCount = actionItems.filter(i => /urgent|high/i.test(i.prioritas || '')).length;
   const doneCount = actionItems.filter(i => i.progres >= 1.0 || /done|selesai|100%/i.test(i.status || '')).length;
@@ -799,13 +835,8 @@ export function generateB15MCSV({
     ['', 'NOTULA RAPAT & PELACAK TINDAK LANJUT B15M', '', '', '', '', '', '', ''],
     ['', 'Hari & Tanggal', escapeCSV(formatB15MDate(meetingDate)), '', 'Waktu', escapeCSV(timeRange), '', 'Lokasi', 'Online Zoom Meeting'],
     ['', 'Fasilitator', escapeCSV(facilitator), '', 'Meeting Title', escapeCSV(meetingTitle), '', 'Sifat Rapat', 'Internal Operasional'],
-    ['', 'Daftar Hadir & Absensi Tim', '', '', '', '', '', '', ''],
-    ['', 'SSS', escapeCSV(attendance.SSS || ''), '', '', '', '', '', ''],
-    ['', 'SOSM', escapeCSV(attendance.SOSM || ''), '', '', '', '', '', ''],
-    ['', 'SOPAL', escapeCSV(attendance.SOPAL || ''), '', '', '', '', '', ''],
-    ['', 'PBS', escapeCSV(attendance.PBS || ''), '', '', '', '', '', ''],
-    ['', 'SOTS', escapeCSV(attendance.SOTS || ''), '', '', '', '', '', ''],
-    ['', 'Corporate', escapeCSV(attendance.Corporate || ''), '', '', '', '', '', ''],
+    ['', `Daftar Hadir Peserta Zoom (${participantInfo.count} Peserta)`, '', '', '', '', '', '', ''],
+    ['', 'Peserta Zoom', escapeCSV(participantInfo.formattedText), '', '', '', '', '', ''],
     ['', '', '', '', '', '', '', '', ''],
     ['', 'TOTAL TINDAK LANJUT', '', 'PRIORITAS TINGGI / URGENT', '', 'ITEM SELESAI (100%)', '', 'DEPARTEMEN TERLIBAT', ''],
     ['', String(totalItems), '', String(urgentCount), '', String(doneCount), '', String(uniqueDepts), ''],
@@ -873,7 +904,7 @@ export function formatB15MWhatsAppMessage({
   actionItems = [],
   actualParticipants = []
 }) {
-  const attendance = mapB15MAttendance(actualParticipants);
+  const participantInfo = formatZoomParticipantList(actualParticipants);
   const totalItems = actionItems.length;
   const urgentCount = actionItems.filter(i => /urgent|high/i.test(i.prioritas || '')).length;
   const doneCount = actionItems.filter(i => i.progres >= 1.0 || /done|selesai|100%/i.test(i.status || '')).length;
@@ -891,13 +922,8 @@ export function formatB15MWhatsAppMessage({
     `🔒 *Sifat Rapat:* Internal Operasional`,
     ``,
     `━━━━━━━━━━━━━━━━━━━━━`,
-    `👥 *ABSENSI & KEHADIRAN TIM:*`,
-    `• *SSS:* ${attendance.SSS || '-'}`,
-    `• *SOSM:* ${attendance.SOSM || '-'}`,
-    `• *SOPAL:* ${attendance.SOPAL || '-'}`,
-    `• *PBS:* ${attendance.PBS || '-'}`,
-    `• *SOTS:* ${attendance.SOTS || '-'}`,
-    `• *Corporate:* ${attendance.Corporate || '-'}`,
+    `👥 *DAFTAR HADIR PESERTA ZOOM (${participantInfo.count} Orang):*`,
+    participantInfo.formattedText,
     ``,
     `━━━━━━━━━━━━━━━━━━━━━`,
     `📊 *RINGKASAN METRIK PELACAK TINDAK LANJUT:*`,

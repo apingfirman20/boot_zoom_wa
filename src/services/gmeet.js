@@ -727,7 +727,8 @@ export async function syncB15MToGoogleSheetsMaster({
   timeRange = '08:00 - 08:30 WIB',
   facilitator = 'Wajdi Hariyadi',
   meetingTitle = 'B15M - Fleet & Operations Sync',
-  attendance = {},
+  participantsList = '',
+  participantsCount = 0,
   actionItems = []
 } = {}) {
   if (!isGoogleConfigured()) return null;
@@ -786,13 +787,8 @@ export async function syncB15MToGoogleSheetsMaster({
       ['Hari & Tanggal', formattedDate, 'Waktu', timeRange, 'Lokasi', 'Online Zoom Meeting'],
       ['Fasilitator', facilitator, 'Meeting Title', meetingTitle, 'Sifat Rapat', 'Internal Operasional'],
       [],
-      ['DAFTAR HADIR & ABSENSI TIM'],
-      ['SSS', attendance.SSS || '-'],
-      ['SOSM', attendance.SOSM || '-'],
-      ['SOPAL', attendance.SOPAL || '-'],
-      ['PBS', attendance.PBS || '-'],
-      ['SOTS', attendance.SOTS || '-'],
-      ['Corporate', attendance.Corporate || '-'],
+      [`DAFTAR HADIR PESERTA ZOOM (${participantsCount} Orang)`],
+      ['Peserta Hadir', participantsList || '-'],
       [],
       ['RINGKASAN METRIK', `Total: ${totalItems} Items`, `Urgent/High: ${urgentCount} Items`, `Selesai (100%): ${doneCount} Items`],
       [],

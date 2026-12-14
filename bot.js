@@ -101,7 +101,7 @@ import {
   formatB15MFileDate,
   formatB15MDate,
   formatB15MSheetName,
-  mapB15MAttendance,
+  formatZoomParticipantList,
   mergeCarryOverActionItems
 } from './src/services/b15m.js';
 
@@ -675,6 +675,7 @@ async function sendMeetingEndedSummary(meetingId, webhookObject = null, targetRe
         try {
           const b15mCfg = getB15MConfig();
           const targetSheetId = process.env.GOOGLE_SHEETS_B15M_ID || b15mCfg.masterSpreadsheetId || '';
+          const pInfo = formatZoomParticipantList(participants);
           sheetsInfo = await syncB15MToGoogleSheetsMaster({
             spreadsheetId: targetSheetId,
             sheetName: formatB15MSheetName(meetingDate),
@@ -682,7 +683,8 @@ async function sendMeetingEndedSummary(meetingId, webhookObject = null, targetRe
             timeRange,
             facilitator: 'Wajdi Hariyadi',
             meetingTitle: b15mTopic,
-            attendance: mapB15MAttendance(participants),
+            participantsList: pInfo.formattedText,
+            participantsCount: pInfo.count,
             actionItems
           });
           if (sheetsInfo?.spreadsheetId) {
