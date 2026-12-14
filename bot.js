@@ -2097,20 +2097,15 @@ async function startBot() {
         cleanText = cleanText.replace(new RegExp(`@${botName}\\b`, 'gi'), '').trim();
       }
 
-      // Proteksi Grup: Di dalam grup WhatsApp, abaikan obrolan biasa yang BUKAN tentang meeting/jadwal/slot kosong
-      // jika bot tidak di-tag/di-mention langsung oleh anggota grup (mencegah bot ikut-ikutan obrolan lain)
-      if (isGroup && !isBotMentioned && !isVoiceNote && !isQuotedBot) {
-        const hasMeetingContext = /(?:zoom|gmeet|google\s+meet|\bmeet\b|meeting|miting|jadwal|rapat|kosong|slot|b15m|b\s*15m|rekap|notula|notulan|notulensi|follow\s*-?\s*up|tindak\s*lanjut|update|progres|progress|gratis|cadangan|free|rekam|merekam|direkam)/i.test(cleanText) ||
-                                  /^[!/#]/.test(cleanText) ||
-                                  Boolean(parseEmptySlotsCommand(cleanText)) ||
-                                  Boolean(parseFreeZoomCommand(cleanText)) ||
-                                  Boolean(parseSummaryCommand(cleanText)) ||
-                                  Boolean(parseMeetingQaCommand(cleanText)) ||
-                                  Boolean(parseUpdateActionItemCommand(cleanText)) ||
-                                  Boolean(parseLiveStatusCommand(cleanText)) ||
-                                  Boolean(parseFlexibleMeetingQuery(cleanText));
-        if (!hasMeetingContext) {
-          continue; // Lewati obrolan biasa antar anggota grup agar bot tidak ikut-ikutan
+      // Proteksi Grup Ketat:
+      // Di dalam grup WhatsApp, jika bot TIDAK di-tag (@bot) dan TIDAK di-reply (quote):
+      // Bot HANYA boleh merespons perintah eksplisit MEMBUAT jadwal Zoom / Google Meet (parseMeetingCommand).
+      // Selain itu (pengumuman, diskusi, Q&A, rekap, cek jadwal, update, dll.), bot WAJIB DIAM menunggu di-tag/di-reply!
+      const isUntaggedGroup = isGroup && !isBotMentioned && !isVoiceNote && !isQuotedBot;
+      if (isUntaggedGroup) {
+        const isExplicitCreateMeeting = Boolean(parseMeetingCommand(cleanText));
+        if (!isExplicitCreateMeeting) {
+          continue; // Diam total — jangan ikut campur obrolan atau pengumuman grup!
         }
       }
 

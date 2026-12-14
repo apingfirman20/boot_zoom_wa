@@ -93,12 +93,20 @@ export function parseMeetingCommand(messageText, defaultTz = process.env.DEFAULT
     return null;
   }
 
-  // 3. Deteksi apakah ini hanya obrolan biasa yang menyebut kata zoom / aplikasi zoom (BUKAN perintah membuat)
+  // Abaikan pengumuman/broadcast panjang di grup (misal "Selamat Siang Bapak Ibu sekalian, Izin menginformasikan...")
+  const isLongAnnouncement = text.length > 220 ||
+                             /\b(?:selamat\s+(?:pagi|siang|sore|malam)\s+bapak|izin\s+menginformasikan|adapun\s+agenda|yth\.\s*bapak|dengan\s+hormat|demikian\s+kami\s+sampaikan)\b/i.test(lower);
+  if (isLongAnnouncement) {
+    return null;
+  }
+
+  // 3. Deteksi apakah ini hanya obrolan biasa / pengumuman yang menyebut kata zoom / meeting (BUKAN perintah membuat)
   const isCasualChatAboutZoom = /(?:^|\s)(?:di|pada|dalam)\s+(?:zoom|gmeet|meet)(?:nya)?(?:\s|$)/i.test(lower) ||
                                 /(?:(?:zoom|gmeet|meet)(?:nya)?\s+(?:error|rusak|lemot|bermasalah|ngefreeze|lag|putus|aman|bagus|bisa|gabisa|gak\s+bisa))/i.test(lower) ||
                                 /(?:lagi|sedang)\s+(?:buka|masuk|ikut|ada\s+di)\s+(?:zoom|gmeet|meet)/i.test(lower) ||
                                 /(?:buka|tutup|update|install|download)\s+(?:zoom|gmeet|meet)/i.test(lower) ||
-                                /(?:(?:zoom|gmeet)\s+(?:siapa|apa|kenapa|kok|mana))/i.test(lower);
+                                /(?:(?:zoom|gmeet)\s+(?:siapa|apa|kenapa|kok|mana))/i.test(lower) ||
+                                /\b(?:ada\s+(?:meeting|miting|rapat|zoom|gmeet)|jangan\s+lupa\s+(?:hadir|join|ikut|masuk)|harap\s+(?:hadir|join|ikut)|mengikuti\s+(?:meeting|rapat|zoom|sosialisasi)|diundang)\b/i.test(lower);
 
   // 4. Periksa apakah ada INTENSI EKSPLISIT untuk membuat meeting / meminta link zoom atau google meet:
   const isCommandPrefix = /^[!/](?:meeting|zoom|gmeet|meet)/i.test(lower);
