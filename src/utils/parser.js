@@ -656,6 +656,64 @@ export function parseHelpCommand(messageText, { isGroup = false, isBotMentioned 
  * @param {string} messageText
  * @returns {{ isSummaryCommand: boolean, meetingId: string|null }|null}
  */
+/**
+ * Mengekstrak tanggal spesifik (YYYY-MM-DD dalam WIB) dari teks bahasa Indonesia.
+ * Mendukung: "kemarin", "tanggal 10 des", "tgl 10 desember 2026", "10/12", "2026-12-10".
+ */
+function extractTargetDateFromText(lowerText, defaultTz = process.env.DEFAULT_TIMEZONE || 'Asia/Jakarta') {
+  const nowParts = getNowInTimezone(defaultTz);
+  const pad2 = n => String(n).padStart(2, '0');
+
+  if (/\b(?:kemarin|kemaren)\b/i.test(lowerText)) {
+    const d = new Date(Date.UTC(nowParts.year, nowParts.month - 1, nowParts.day - 1));
+    return `${d.getUTCFullYear()}-${pad2(d.getUTCMonth() + 1)}-${pad2(d.getUTCDate())}`;
+  }
+
+  // Format ISO YYYY-MM-DD
+  const isoMatch = lowerText.match(/\b(20\d{2})-(\d{1,2})-(\d{1,2})\b/);
+  if (isoMatch) {
+    return `${isoMatch[1]}-${pad2(isoMatch[2])}-${pad2(isoMatch[3])}`;
+  }
+
+  // Format nama bulan Indonesia/Inggris: "10 des", "tanggal 10 desember 2026", "tgl 5 nov"
+  const monthMap = {
+    jan: 1, januari: 1, january: 1,
+    feb: 2, februari: 2, february: 2,
+    mar: 3, maret: 3, march: 3,
+    apr: 4, april: 4,
+    mei: 5, may: 5,
+    jun: 6, juni: 6, june: 6,
+    jul: 7, juli: 7, july: 7,
+    agu: 8, agt: 8, agustus: 8, aug: 8, august: 8,
+    sep: 9, sept: 9, september: 9,
+    okt: 10, oktober: 10, oct: 10, october: 10,
+    nov: 11, november: 11,
+    des: 12, desember: 12, dec: 12, december: 12
+  };
+  const namedMatch = lowerText.match(/(?:\b(?:tanggal|tgl)\s*)?\b(\d{1,2})\s+(jan(?:uari|uary)?|feb(?:ruari|ruary)?|mar(?:et|ch)?|apr(?:il)?|mei|may|jun(?:i|e)?|jul(?:i|y)?|agu(?:stus)?|agt|aug(?:ust)?|sep(?:t|tember)?|okt(?:ober)?|oct(?:ober)?|nov(?:ember)?|des(?:ember)?|dec(?:ember)?)(?:\s+(20\d{2}))?\b/i);
+  if (namedMatch) {
+    const day = parseInt(namedMatch[1], 10);
+    const month = monthMap[namedMatch[2].toLowerCase()];
+    const year = namedMatch[3] ? parseInt(namedMatch[3], 10) : nowParts.year;
+    if (day >= 1 && day <= 31 && month >= 1 && month <= 12) {
+      return `${year}-${pad2(month)}-${pad2(day)}`;
+    }
+  }
+
+  // Format DD/MM atau DD/MM/YYYY
+  const slashMatch = lowerText.match(/(?:\b(?:tanggal|tgl)\s*)\b(\d{1,2})[/-](\d{1,2})(?:[/-](20\d{2}))?\b/i);
+  if (slashMatch) {
+    const day = parseInt(slashMatch[1], 10);
+    const month = parseInt(slashMatch[2], 10);
+    const year = slashMatch[3] ? parseInt(slashMatch[3], 10) : nowParts.year;
+    if (day >= 1 && day <= 31 && month >= 1 && month <= 12) {
+      return `${year}-${pad2(month)}-${pad2(day)}`;
+    }
+  }
+
+  return null;
+}
+
 export function parseSummaryCommand(messageText) {
   if (!messageText || typeof messageText !== 'string') return null;
   const text = messageText.trim();
@@ -671,9 +729,11 @@ export function parseSummaryCommand(messageText) {
   }
 
   const wantsExcel = /\b(?:excel(?:nya)?|xlsx|spreadsheet|xlxs)\b/i.test(lower);
-  const hasNotulaWord = /\b(?:rekap(?:an)?|summary|notula|notulan|notulensi|ringkasan|laporan|absen(?:si)?)\b/i.test(lower);
+  const hasNotulaWord = /\b(?:rekap(?:an|nya)?|summary|notula(?:nya)?|notulan(?:nya)?|notulensi|ringkasan(?:nya)?|laporan(?:nya)?|absen(?:si)?)\b/i.test(lower);
   const hasSummaryWord = wantsExcel || hasNotulaWord;
   const wantsToday = /\b(?:sekarang|hari\s+ini|today|skrg|tgl\s*(?:ini|sekarang)|tanggal\s+(?:ini|sekarang))\b/i.test(lower);
+  const wantsYesterday = /\b(?:kemarin|kemaren)\b/i.test(lower);
+  const targetDateStr = extractTargetDateFromText(lower);
 
   const isPrefix = /^[!/#](?:rekap|summary|notula|notulan|notulensi|ringkasan|excel|b15m)\b/i.test(lower);
 
@@ -690,11 +750,11 @@ export function parseSummaryCommand(messageText) {
 
   const mentionsB15M = /\bb15m\b|b 15 m|b-15m|b 15m/i.test(lower);
 
-  const isNatural = /^(?:rekap(?:an)?|summary|notula|notulan|notulensi|ringkasan|absen(?:si)?|laporan)\s+(?:kehadiran|peserta|meeting|rapat|zoom|gmeet|google\s*meet|hasil|excel(?:nya)?|tanggal|hari\s+ini|b15m|b\s*15m)?\b/i.test(lower) ||
-                    /^(?:rekap(?:an)?|summary|notula|notulan|notulensi|ringkasan|absen(?:si)?)$/i.test(lower) ||
-                    /\b(?:minta|kirim(?:kan)?|lihat|cek|buat(?:kan)?|buatin|mana|kasih|tolong|download|unduh|export|ekspor)\b\s+.*?\b(?:rekap(?:an)?|summary|notula|notulan|notulensi|ringkasan|laporan|absen(?:si)?|excel(?:nya)?)\b/i.test(lower) ||
-                    (hasNotulaWord && (wantsExcel || wantsToday || mentionsB15M || /\b(?:meeting|rapat|zoom|gmeet|google\s*meet|kehadiran|peserta)\b/i.test(lower))) ||
-                    (wantsExcel && (wantsToday || mentionsB15M || /\b(?:mana|kirim(?:kan)?|buat(?:kan)?|buatin|minta|notula|notulan|notulensi|rekap|ringkasan|rapat|meeting|zoom)\b/i.test(lower))) ||
+  const isNatural = /^(?:rekap(?:an|nya)?|summary|notula(?:nya)?|notulan(?:nya)?|notulensi|ringkasan(?:nya)?|absen(?:si)?|laporan(?:nya)?)\s+(?:kehadiran|peserta|meeting|rapat|zoom|gmeet|google\s*meet|hasil|excel(?:nya)?|tanggal|tgl|hari\s+ini|kemarin|kemaren|b15m|b\s*15m)?\b/i.test(lower) ||
+                    /^(?:rekap(?:an|nya)?|summary|notula(?:nya)?|notulan(?:nya)?|notulensi|ringkasan(?:nya)?|absen(?:si)?)$/i.test(lower) ||
+                    /\b(?:minta|kirim(?:kan)?|lihat|cek|buat(?:kan)?|buatin|mana|kasih|tolong|download|unduh|export|ekspor)\b\s+.*?\b(?:rekap(?:an|nya)?|summary|notula(?:nya)?|notulan(?:nya)?|notulensi|ringkasan(?:nya)?|laporan(?:nya)?|absen(?:si)?|excel(?:nya)?)\b/i.test(lower) ||
+                    (hasNotulaWord && (wantsExcel || wantsToday || wantsYesterday || Boolean(targetDateStr) || mentionsB15M || /\b(?:meeting|rapat|zoom|gmeet|google\s*meet|kehadiran|peserta)\b/i.test(lower))) ||
+                    (wantsExcel && (wantsToday || wantsYesterday || Boolean(targetDateStr) || mentionsB15M || /\b(?:mana|kirim(?:kan)?|buat(?:kan)?|buatin|minta|notula|notulan|notulensi|rekap|ringkasan|rapat|meeting|zoom)\b/i.test(lower))) ||
                     (mentionsB15M && (hasSummaryWord || /\b(?:hadir|hasil)\b/i.test(lower) || /^(?:minta|kirim(?:kan)?|lihat|cek|mana|hasil)\s+(?:hasil\s+)?(?:rapat\s+)?(?:b\s*-?15\s*m)\b/i.test(lower))) ||
                     /^b\s*-?15\s*m$/i.test(lower);
 
@@ -714,7 +774,9 @@ export function parseSummaryCommand(messageText) {
     meetingId,
     isB15M,
     wantsExcel,
-    wantsToday
+    wantsToday,
+    wantsYesterday,
+    targetDateStr
   };
 }
 

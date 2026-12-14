@@ -2,11 +2,13 @@ import fs from 'fs';
 import path from 'path';
 import { checkMeetingExists, getUpcomingZoomMeetings } from './zoom.js';
 import { parseToDate, getDatePartsInTimezone, getNowInTimezone } from '../utils/datetime.js';
+import { isSupabaseConfigured, supabaseGetKV, supabaseSetKV } from './supabase.js';
 
 const STORAGE_DIR = process.env.STORAGE_DIR || '.';
 const DATA_DIR = path.join(STORAGE_DIR, 'data');
 const MEETINGS_FILE = path.join(DATA_DIR, 'meetings.json');
 const ARCHIVES_FILE = path.join(DATA_DIR, 'meeting_archives.json');
+const CONFIG_FILE = path.join(DATA_DIR, 'b15m_config.json');
 
 // Pastikan direktori dan file data tersedia
 function ensureFile() {
@@ -22,6 +24,94 @@ function ensureArchivesFile() {
   ensureFile();
   if (!fs.existsSync(ARCHIVES_FILE)) {
     fs.writeFileSync(ARCHIVES_FILE, JSON.stringify([], null, 2), 'utf-8');
+  }
+}
+
+function ensureConfigFile() {
+  ensureFile();
+  if (!fs.existsSync(CONFIG_FILE)) {
+    fs.writeFileSync(CONFIG_FILE, JSON.stringify({}, null, 2), 'utf-8');
+  }
+}
+
+function writeJsonWithCloudSync(filePath, kvKey, data) {
+  fs.writeFileSync(filePath, JSON.stringify(data, null, 2), 'utf-8');
+  if (isSupabaseConfigured()) {
+    supabaseSetKV(kvKey, data).catch(() => {});
+  }
+}
+
+/**
+ * Menarik data jadwal, arsip notula B15M, dan konfigurasi dari Supabase saat bot pertama kali menyala
+ * agar data tetap aman 100% walaupun container baru di-redeploy tanpa Persistent Volume.
+ */
+export async function hydrateStorageFromSupabase() {
+  if (!isSupabaseConfigured()) return { synced: false, reason: 'not_configured' };
+
+  ensureArchivesFile();
+  ensureConfigFile();
+  const report = { synced: true, meetings: 0, archives: 0, config: false };
+
+  try {
+    const cloudMeetings = await supabaseGetKV('meetings');
+    if (Array.isArray(cloudMeetings) && cloudMeetings.length > 0) {
+      const localRaw = JSON.parse(fs.readFileSync(MEETINGS_FILE, 'utf-8') || '[]');
+      const mergedMap = new Map();
+      for (const m of cloudMeetings) mergedMap.set(String(m.id), m);
+      for (const m of localRaw) mergedMap.set(String(m.id), m);
+      const merged = Array.from(mergedMap.values());
+      fs.writeFileSync(MEETINGS_FILE, JSON.stringify(merged, null, 2), 'utf-8');
+      report.meetings = merged.length;
+    }
+
+    const cloudArchives = await supabaseGetKV('meeting_archives');
+    if (Array.isArray(cloudArchives) && cloudArchives.length > 0) {
+      const localArch = JSON.parse(fs.readFileSync(ARCHIVES_FILE, 'utf-8') || '[]');
+      const archMap = new Map();
+      for (const a of cloudArchives) archMap.set(`${a.id}_${a.dateWib}`, a);
+      for (const a of localArch) archMap.set(`${a.id}_${a.dateWib}`, a);
+      const mergedArch = Array.from(archMap.values())
+        .sort((a, b) => (parseToDate(b.startTime || b.updatedAt).getTime() || 0) - (parseToDate(a.startTime || a.updatedAt).getTime() || 0))
+        .slice(0, 60);
+      fs.writeFileSync(ARCHIVES_FILE, JSON.stringify(mergedArch, null, 2), 'utf-8');
+      report.archives = mergedArch.length;
+    }
+
+    const cloudConfig = await supabaseGetKV('b15m_config');
+    if (cloudConfig && typeof cloudConfig === 'object' && !Array.isArray(cloudConfig)) {
+      const localCfg = JSON.parse(fs.readFileSync(CONFIG_FILE, 'utf-8') || '{}');
+      const mergedCfg = { ...cloudConfig, ...localCfg };
+      fs.writeFileSync(CONFIG_FILE, JSON.stringify(mergedCfg, null, 2), 'utf-8');
+      report.config = true;
+    }
+
+    console.log(`☁️ [Supabase Hydrate] Berhasil memuat ${report.meetings} jadwal & ${report.archives} arsip notula dari cloud.`);
+    return report;
+  } catch (err) {
+    console.warn('⚠️ Gagal hydrate storage dari Supabase:', err.message);
+    return { synced: false, error: err.message };
+  }
+}
+
+export function getB15MConfig() {
+  ensureConfigFile();
+  try {
+    return JSON.parse(fs.readFileSync(CONFIG_FILE, 'utf-8') || '{}');
+  } catch {
+    return {};
+  }
+}
+
+export function saveB15MConfig(patch = {}) {
+  ensureConfigFile();
+  try {
+    const current = getB15MConfig();
+    const updated = { ...current, ...patch, updatedAt: new Date().toISOString() };
+    writeJsonWithCloudSync(CONFIG_FILE, 'b15m_config', updated);
+    return updated;
+  } catch (err) {
+    console.error('Gagal menyimpan config B15M:', err.message);
+    return null;
   }
 }
 
@@ -51,7 +141,7 @@ export function getActiveMeetings() {
 
     // Simpan kembali jika ada yang dibersihkan
     if (active.length !== list.length) {
-      fs.writeFileSync(MEETINGS_FILE, JSON.stringify(active, null, 2), 'utf-8');
+      writeJsonWithCloudSync(MEETINGS_FILE, 'meetings', active);
     }
 
     return active;
@@ -86,7 +176,7 @@ export function saveScheduledMeeting(meeting) {
       aiSummarySent: false,
       createdAt: new Date().toISOString()
     });
-    fs.writeFileSync(MEETINGS_FILE, JSON.stringify(list, null, 2), 'utf-8');
+    writeJsonWithCloudSync(MEETINGS_FILE, 'meetings', list);
   } catch (err) {
     console.error('Gagal menyimpan meeting ke file:', err.message);
   }
@@ -163,7 +253,7 @@ export function updateMeetingRecording(meetingId, updateData = {}) {
     }
 
     if (updated) {
-      fs.writeFileSync(MEETINGS_FILE, JSON.stringify(list, null, 2), 'utf-8');
+      writeJsonWithCloudSync(MEETINGS_FILE, 'meetings', list);
       return true;
     }
     return false;
@@ -264,7 +354,7 @@ export function removeScheduledMeeting(meetingId) {
     const updated = list.filter(m => String(m.id).trim() !== targetId);
 
     if (updated.length !== list.length) {
-      fs.writeFileSync(MEETINGS_FILE, JSON.stringify(updated, null, 2), 'utf-8');
+      writeJsonWithCloudSync(MEETINGS_FILE, 'meetings', updated);
       console.log(`🗑️ Meeting ID ${meetingId} berhasil dihapus dari jadwal lokal.`);
       return true;
     }
@@ -299,7 +389,7 @@ export function updateScheduledMeeting(meetingId, updateData = {}) {
     }
 
     if (updatedMeeting) {
-      fs.writeFileSync(MEETINGS_FILE, JSON.stringify(list, null, 2), 'utf-8');
+      writeJsonWithCloudSync(MEETINGS_FILE, 'meetings', list);
       console.log(`📝 Meeting ID ${meetingId} berhasil diperbarui di jadwal lokal.`);
       return updatedMeeting;
     }
@@ -667,7 +757,7 @@ export function saveMeetingArchive(entry = {}) {
     });
 
     const trimmed = list.slice(0, 60);
-    fs.writeFileSync(ARCHIVES_FILE, JSON.stringify(trimmed, null, 2), 'utf-8');
+    writeJsonWithCloudSync(ARCHIVES_FILE, 'meeting_archives', trimmed);
     return true;
   } catch (err) {
     console.error('Gagal menyimpan arsip meeting:', err.message);
@@ -733,7 +823,7 @@ export function updateB15MActionItemStatus({ keyword, status = null, progres = n
           matchedItem.progres = Math.max(0, Math.min(1, Number(progres)));
         }
         arch.updatedAt = new Date().toISOString();
-        fs.writeFileSync(ARCHIVES_FILE, JSON.stringify(list, null, 2), 'utf-8');
+        writeJsonWithCloudSync(ARCHIVES_FILE, 'meeting_archives', list);
         return {
           updated: true,
           item: matchedItem,

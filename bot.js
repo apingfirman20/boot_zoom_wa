@@ -47,8 +47,10 @@ import {
   getGoogleMeetingRecordings,
   getGoogleMeetingSummary,
   getRecentEndedGoogleMeetings,
-  uploadB15MExcelToGoogleDrive
+  uploadB15MExcelToGoogleDrive,
+  syncB15MToGoogleSheetsMaster
 } from './src/services/gmeet.js';
+import { isSupabaseConfigured } from './src/services/supabase.js';
 import {
   extractMeetingDetails,
   extractMeetingFromAudio,
@@ -83,7 +85,10 @@ import {
   saveMeetingArchive,
   getMeetingArchives,
   updateB15MActionItemStatus,
-  getPendingUrgentB15MItems
+  getPendingUrgentB15MItems,
+  hydrateStorageFromSupabase,
+  getB15MConfig,
+  saveB15MConfig
 } from './src/services/schedule.js';
 import {
   isB15MMeeting,
@@ -94,6 +99,8 @@ import {
   getDefaultB15MActionItems,
   formatB15MFileDate,
   formatB15MDate,
+  formatB15MSheetName,
+  mapB15MAttendance,
   mergeCarryOverActionItems
 } from './src/services/b15m.js';
 
@@ -162,10 +169,10 @@ function formatHelpMessage(senderName = 'Bapak/Ibu') {
     `• _"minta link meet sekarang untuk rapat direksi"_`,
     `• 🎙️ _Cukup kirimkan Voice Note, bot akan mendengarkan & menjadwalkan otomatis!_`,
     ``,
-    `🔍 *2. PENGECEKAN SLOT WAKTU KOSONG*`,
-    `Untuk mengetahui jam berapa saja akun Zoom siap digunakan:`,
-    `• _"kapan zoom kosong hari ini?"_`,
-    `• _"cek jam kosong"_ atau _"jadwal kosong besok"_`,
+    `🔍 *2. PENGECEKAN SLOT KOSONG & STATUS ZOOM LIVE*`,
+    `Untuk mengetahui ketersediaan ruang Zoom:`,
+    `• _"kapan zoom kosong hari ini?"_ atau _"jadwal kosong besok"_`,
+    `• _"cek zoom live"_ atau _"siapa yang lagi pakai zoom?"_ *(Status Real-Time)*`,
     ``,
     `📋 *3. PEMERIKSAAN JADWAL TERDAFTAR*`,
     `Untuk meninjau seluruh agenda rapat yang aktif:`,
@@ -181,32 +188,32 @@ function formatHelpMessage(senderName = 'Bapak/Ibu') {
     `🗑️ *5. PEMBATALAN RAPAT*`,
     `Untuk membatalkan agenda rapat tertentu (khusus pembuat rapat / Admin):`,
     `• _"batalkan zoom jam 14.00"_`,
-    `• _"hapus zoom tim finance"_`,
-    `• _"hapus zoom [Meeting ID]"_`,
+    `• _"hapus zoom tim finance"_ atau _"hapus zoom [Meeting ID]"_`,
     ``,
-    `📹 *6. PEREKAMAN RAPAT LANGSUNG (LIVE)*`,
-    `Untuk merekam rapat yang sedang berlangsung:`,
-    `• _"rekam"_ atau _"rekam zoom sekarang"_`,
+    `📹 *6. PEREKAMAN LIVE & MENGAKHIRI RAPAT*`,
+    `• _"rekam"_ atau _"rekam zoom sekarang"_ *(Rekam Cloud saat rapat berlangsung)*`,
+    `• _"akhiri meeting"_, _"stop zoom"_, atau _"end boy"_`,
     ``,
-    `🛑 *7. MENGAKHIRI RAPAT BERLANGSUNG*`,
-    `Untuk menyelesaikan dan menutup rapat yang sedang berjalan:`,
-    `• _"akhiri meeting"_ atau _"stop zoom"_`,
-    `• _"end boy"_`,
-    ``,
-    `📊 *8. LAPORAN KEHADIRAN, FILE PRESENSI & NOTULA*`,
-    `Untuk memperoleh rekap kehadiran, file presensi Excel/CSV, dan catatan rapat:`,
+    `📊 *7. NOTULA EXCEL B15M & REKAP TANGGAL SPESIFIK*`,
+    `• _"notula excel"_ atau _"rekap b15m"_ *(Excel Multi-Tab + Carry-Over B15M hari ini)*`,
+    `• _"rekap b15m kemarin"_ atau _"notula excel tanggal 10 des"_ *(Arsip tanggal tertentu)*`,
     `• _"rekap meeting"_ atau _"!rekap [Meeting ID]"_`,
-    `• _"rekap b15m"_ atau _"notula b15m"_ (Notula & Pelacak Excel Khusus B15M 08:00 WIB)`,
+    ``,
+    `💬 *8. TANYA-JAWAB ISI RAPAT & UPDATE PROGRES B15M*`,
+    `• _"meeting tadi bahas apa saja dan yang di follow up sekarang apa?"_`,
+    `• _"tindak lanjut hari ini apa aja"_ atau _"tadi yang ikut meeting siapa saja?"_`,
+    `• _"update RPK & SPP done"_ atau _"progres Kasumi 75%"_ *(Update status di Excel & arsip)*`,
     ``,
     `🆓 *9. ZOOM CADANGAN / GRATISAN*`,
     `Jika akun Zoom utama sedang penuh/terpakai:`,
     `• _"zoom gratisan"_ atau _"zoom cadangan"_ (Tautan Zoom cadangan 40 menit)`,
     `• _"buatkan gmeet sekarang"_ (Alternatif Google Meet resmi tanpa batasan waktu)`,
     ``,
-    `⏰ *PENGINGAT OTOMATIS:*`,
-    `Bot akan otomatis mengirimkan pengingat 15 menit sebelum rapat dimulai ke nomor Anda.`,
+    `⏰ *OTOMATISASI HARIAN:*`,
+    `• Pengingat otomatis H-15 menit sebelum rapat dimulai.`,
+    `• Auto-Jadwal B15M pagi (07:45 WIB hari kerja) & Pengingat Sore item Urgent (16:00 WIB).`,
     ``,
-    `💡 _Catatan: Di dalam grup WhatsApp, silakan tag/mention akun ini untuk menyampaikan instruksi._`
+    `💡 _Catatan: Di dalam grup WhatsApp, Anda bisa langsung mengetik perintah rapat atau tag/reply pesan bot untuk tanya-jawab AI._`
   ].join('\n');
 }
 
@@ -663,11 +670,45 @@ async function sendMeetingEndedSummary(meetingId, webhookObject = null, targetRe
           // Abaikan jika token Google belum punya scope Drive
         }
 
+        let sheetsInfo = null;
+        try {
+          const b15mCfg = getB15MConfig();
+          const targetSheetId = process.env.GOOGLE_SHEETS_B15M_ID || b15mCfg.masterSpreadsheetId || '';
+          sheetsInfo = await syncB15MToGoogleSheetsMaster({
+            spreadsheetId: targetSheetId,
+            sheetName: formatB15MSheetName(meetingDate),
+            formattedDate: formatB15MDate(meetingDate),
+            timeRange,
+            facilitator: 'Wajdi Hariyadi',
+            meetingTitle: b15mTopic,
+            attendance: mapB15MAttendance(participants),
+            actionItems
+          });
+          if (sheetsInfo?.spreadsheetId) {
+            saveB15MConfig({
+              masterSpreadsheetId: sheetsInfo.spreadsheetId,
+              masterSpreadsheetUrl: sheetsInfo.spreadsheetUrl,
+              lastSheetTab: sheetsInfo.sheetName
+            });
+            console.log(`📊 Google Sheets Master B15M diperbarui (Tab "${sheetsInfo.sheetName}"): ${sheetsInfo.spreadsheetUrl}`);
+          }
+        } catch (sheetsErr) {
+          // Abaikan jika token Google belum punya scope Sheets
+        }
+
+        const captionParts = [];
+        if (sheetsInfo?.spreadsheetUrl) {
+          captionParts.push(`📊 *Google Sheets Master B15M (Tab ${sheetsInfo.sheetName}):*\n${sheetsInfo.spreadsheetUrl}`);
+        }
+        if (driveInfo?.webViewLink) {
+          captionParts.push(`☁️ *Arsip Excel Google Drive:*\n${driveInfo.webViewLink}`);
+        }
+
         await globalSock.sendMessage(targetPhone, {
           document: fileBuf,
           mimetype: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
           fileName: fileName,
-          caption: driveInfo?.webViewLink ? `☁️ *Tersimpan otomatis di Google Drive:*\n${driveInfo.webViewLink}` : undefined
+          caption: captionParts.length > 0 ? captionParts.join('\n\n') : undefined
         });
         console.log(`📎 File Excel B15M ${fileName} berhasil dikirim ke ${targetPhone}`);
       } catch (excelErr) {
@@ -1263,6 +1304,95 @@ async function pollPendingAiSummaries() {
 }
 
 let lastAfternoonDigestDate = '';
+let lastMorningB15MDate = '';
+
+/**
+ * Auto-Jadwal & Pengingat B15M Pagi (hari kerja Senin-Jumat pukul 07:45 - 07:55 WIB).
+ * Jika belum ada jadwal Zoom jam 08:00 WIB pada hari tersebut, bot otomatis membuatkan link Zoom B15M
+ * dengan Auto Cloud Recording dan mengirimkannya ke grup/nomor target.
+ */
+async function pollMorningB15MAutoSchedule() {
+  if (!globalSock) return;
+  if (String(process.env.B15M_AUTO_SCHEDULE || 'true').toLowerCase() === 'false') return;
+
+  const tz = process.env.DEFAULT_TIMEZONE || 'Asia/Jakarta';
+  const parts = getDatePartsInTimezone(new Date(), tz);
+  const utcDay = new Date(Date.UTC(parts.year, parts.month - 1, parts.day)).getUTCDay();
+  // Hanya hari kerja (Senin=1 s.d. Jumat=5)
+  if (utcDay === 0 || utcDay === 6) return;
+  if (parts.hour !== 7 || parts.minute < 45 || parts.minute > 55) return;
+
+  const todayWibStr = `${parts.year}-${String(parts.month).padStart(2, '0')}-${String(parts.day).padStart(2, '0')}`;
+  if (lastMorningB15MDate === todayWibStr) return;
+
+  const targetPhone = process.env.B15M_GROUP_JID || process.env.DEFAULT_NOTIFICATION_PHONE || process.env.ADMIN_PHONE;
+  if (!targetPhone) return;
+
+  lastMorningB15MDate = todayWibStr;
+
+  try {
+    await syncMeetingsWithZoom();
+  } catch (e) {
+    // Lanjut dengan data lokal
+  }
+
+  const active = getActiveMeetings();
+  const alreadyHasMorning = active.some(m => {
+    if (m.platform === 'GMEET' || !m.startTime) return false;
+    return formatB15MFileDate(m.startTime) === todayWibStr && isB15MMeeting(m, m.topic, m.startTime);
+  });
+
+  if (alreadyHasMorning) {
+    console.log(`☀️ [Auto-B15M 07:45] Jadwal Zoom B15M untuk ${todayWibStr} sudah tersedia, tidak membuat ulang.`);
+    return;
+  }
+
+  const startTimeISO = `${todayWibStr}T08:00:00+07:00`;
+  try {
+    const meeting = await createZoomMeeting({
+      topic: 'B15M - Fleet & Operations Sync',
+      startTime: startTimeISO,
+      duration: 60,
+      autoRecord: true
+    });
+
+    saveScheduledMeeting({
+      meetingId: meeting.meetingId,
+      platform: 'ZOOM',
+      topic: meeting.topic,
+      startTime: startTimeISO,
+      duration: 60,
+      joinUrl: meeting.joinUrl,
+      passcode: meeting.passcode,
+      autoRecord: true,
+      requesterPhone: targetPhone,
+      recordRequesterPhone: targetPhone,
+      reminderSent: true
+    });
+
+    const msgText = [
+      `☀️ *AUTO-JADWAL RAPAT PAGI B15M (${formatB15MDate(new Date())})*`,
+      ``,
+      `Yth. Bapak/Ibu,`,
+      `Karena belum ada jadwal Zoom pukul 08.00 WIB, berikut tautan Zoom B15M yang telah disiapkan otomatis:`,
+      ``,
+      `📌 *Topik Agenda:* ${meeting.topic}`,
+      `🗓️ *Waktu Pelaksanaan:* ${formatMeetingTime(startTimeISO)}`,
+      `🔗 *Tautan Zoom:*`,
+      `${meeting.joinUrl}`,
+      `🆔 *Meeting ID:* ${meeting.meetingId}`,
+      meeting.passcode ? `🔑 *Passcode:* ${meeting.passcode}` : null,
+      `📹 *Perekaman Cloud:* Aktif`,
+      ``,
+      `_Setelah rapat berakhir, notula & file Excel B15M akan disusun dan dikirim otomatis._`
+    ].filter(Boolean).join('\n');
+
+    await globalSock.sendMessage(targetPhone, { text: msgText });
+    console.log(`☀️ [Auto-B15M 07:45] Link Zoom B15M (${meeting.meetingId}) otomatis dibuat & dikirim ke ${targetPhone}`);
+  } catch (err) {
+    console.error('❌ Gagal membuat Auto-Jadwal B15M pagi:', err.message);
+  }
+}
 
 /**
  * Pengingat sore otomatis (pukul 16:00 WIB) untuk menagih progres item B15M
@@ -1315,22 +1445,71 @@ async function pollAfternoonB15MDigest() {
 setInterval(() => {
   pollPendingSummaries().catch(() => {});
   pollPendingAiSummaries().catch(() => {});
+  pollMorningB15MAutoSchedule().catch(() => {});
   pollAfternoonB15MDigest().catch(() => {});
 }, 2 * 60 * 1000);
 
 
+function escapeHtml(str) {
+  return String(str || '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
 function getDashboardHtml() {
-  const activeCount = getActiveMeetings().length;
+  const activeMeetings = getActiveMeetings();
+  const activeCount = activeMeetings.length;
   const isConnected = botStatus === 'connected';
   const isWaitingQr = botStatus === 'waiting_qr' && latestQr;
-  const refreshInterval = isWaitingQr ? 5 : 20;
+  const refreshInterval = isWaitingQr ? 5 : 25;
+
+  const archives = getMeetingArchives(5);
+  const latestB15M = archives.find(a => a.isB15M && Array.isArray(a.actionItems) && a.actionItems.length > 0) || null;
+  const b15mItems = latestB15M?.actionItems || [];
+  const totalItems = b15mItems.length;
+  const urgentItems = b15mItems.filter(i => /urgent|high/i.test(i.prioritas || '')).length;
+  const doneItems = b15mItems.filter(i => Number(i.progres) >= 1 || /done|selesai|100%/i.test(i.status || '')).length;
+  const pendingPreview = b15mItems
+    .filter(i => !(Number(i.progres) >= 1 || /done|selesai|100%/i.test(i.status || '')))
+    .slice(0, 6);
+
+  const b15mCfg = getB15MConfig();
+  const masterSheetUrl = b15mCfg.masterSpreadsheetUrl || (process.env.GOOGLE_SHEETS_B15M_ID ? `https://docs.google.com/spreadsheets/d/${process.env.GOOGLE_SHEETS_B15M_ID}/edit` : '');
+
+  const meetingsRowsHtml = activeMeetings.length > 0
+    ? activeMeetings.slice(0, 6).map(m => {
+        const badge = m.platform === 'GMEET' ? '<span class="pill pill-green">GMeet</span>' : '<span class="pill pill-blue">Zoom</span>';
+        return `<div class="list-row">
+          <div class="list-main"><b>${escapeHtml(m.topic || 'Meeting')}</b> ${badge}</div>
+          <div class="list-sub">🗓️ ${escapeHtml(formatMeetingTime(m.startTime))} • ID: ${escapeHtml(m.id)}</div>
+        </div>`;
+      }).join('')
+    : `<div class="empty-note">Belum ada jadwal meeting aktif terdaftar hari ini.</div>`;
+
+  const b15mRowsHtml = pendingPreview.length > 0
+    ? pendingPreview.map(it => {
+        const pct = Math.round((Number(it.progres) || 0) * 100);
+        const isUrg = /urgent|high/i.test(it.prioritas || '');
+        return `<div class="list-row">
+          <div class="list-main">
+            <span class="pill ${isUrg ? 'pill-red' : 'pill-amber'}">${escapeHtml(it.prioritas || 'Medium')}</span>
+            <b>${escapeHtml(it.kapal_proyek || 'Operasional')}</b>
+            <span class="pct">${pct}%</span>
+          </div>
+          <div class="list-sub">${escapeHtml(it.isu_rangkuman || '')}</div>
+          <div class="list-meta">👤 ${escapeHtml(it.pic || '-')} • ⏱️ ${escapeHtml(it.target_deadline || 'IN PROGRESS')}</div>
+        </div>`;
+      }).join('')
+    : `<div class="empty-note">${latestB15M ? '🎉 Seluruh item tindak lanjut B15M sudah selesai!' : 'Belum ada arsip notula B15M tersimpan.'}</div>`;
 
   return `<!DOCTYPE html>
 <html lang="id">
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>Bot Zoom AI WhatsApp - Status & QR</title>
+  <title>Bot Zoom AI WhatsApp - Dashboard & B15M Tracker</title>
   <meta http-equiv="refresh" content="${refreshInterval}">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -1339,123 +1518,113 @@ function getDashboardHtml() {
     * { box-sizing: border-box; margin: 0; padding: 0; }
     body {
       font-family: 'Inter', -apple-system, BlinkMacSystemFont, sans-serif;
-      background: radial-gradient(circle at 50% 20%, #1a1f35 0%, #0c0f1d 100%);
+      background: radial-gradient(circle at 50% 10%, #1a1f35 0%, #0b0f1c 100%);
       color: #e2e8f0;
       min-height: 100vh;
-      display: flex;
-      flex-direction: column;
-      align-items: center;
-      justify-content: center;
-      padding: 24px 16px;
+      padding: 28px 16px;
     }
+    .wrap { max-width: 980px; margin: 0 auto; }
+    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 18px; }
     .card {
-      background: rgba(26, 32, 53, 0.7);
-      backdrop-filter: blur(16px);
-      border: 1px solid rgba(255, 255, 255, 0.1);
-      border-radius: 20px;
-      padding: 32px;
-      max-width: 480px;
-      width: 100%;
-      box-shadow: 0 20px 40px rgba(0, 0, 0, 0.5);
-      text-align: center;
+      background: rgba(26, 32, 53, 0.78);
+      backdrop-filter: blur(14px);
+      border: 1px solid rgba(255, 255, 255, 0.09);
+      border-radius: 18px;
+      padding: 24px;
+      box-shadow: 0 18px 36px rgba(0, 0, 0, 0.45);
     }
+    .hero { text-align: center; margin-bottom: 18px; }
     .badge {
-      display: inline-flex;
-      align-items: center;
-      gap: 8px;
-      padding: 6px 14px;
-      border-radius: 9999px;
-      font-size: 13px;
-      font-weight: 600;
-      margin-bottom: 20px;
+      display: inline-flex; align-items: center; gap: 8px;
+      padding: 6px 14px; border-radius: 9999px; font-size: 13px; font-weight: 600; margin-bottom: 14px;
     }
     .badge-online { background: rgba(34, 197, 94, 0.15); color: #4ade80; border: 1px solid rgba(34, 197, 94, 0.3); }
     .badge-waiting { background: rgba(234, 179, 8, 0.15); color: #facc15; border: 1px solid rgba(234, 179, 8, 0.3); }
     .badge-dot { width: 8px; height: 8px; border-radius: 50%; background: currentColor; }
-    h1 { font-size: 22px; font-weight: 700; margin-bottom: 8px; color: #fff; }
-    p.desc { font-size: 14px; color: #94a3b8; margin-bottom: 24px; line-height: 1.5; }
-    .qr-box {
-      background: #ffffff;
-      padding: 16px;
-      border-radius: 16px;
-      display: inline-block;
-      margin-bottom: 20px;
-      box-shadow: 0 10px 25px rgba(0, 0, 0, 0.4);
-    }
-    .qr-box img { display: block; border-radius: 8px; }
-    .info-list {
-      text-align: left;
-      background: rgba(15, 23, 42, 0.6);
-      border: 1px solid rgba(255, 255, 255, 0.05);
-      border-radius: 12px;
-      padding: 16px;
-      font-size: 13px;
-      margin-bottom: 20px;
-    }
-    .info-item {
-      display: flex;
-      justify-content: space-between;
-      padding: 6px 0;
-      border-bottom: 1px solid rgba(255, 255, 255, 0.05);
-    }
-    .info-item:last-child { border-bottom: none; }
-    .info-label { color: #94a3b8; }
-    .info-val { color: #f8fafc; font-weight: 600; }
-    .features {
-      text-align: left;
-      background: rgba(59, 130, 246, 0.08);
-      border: 1px solid rgba(59, 130, 246, 0.2);
-      border-radius: 12px;
-      padding: 14px;
-      font-size: 12px;
-      color: #93c5fd;
-      line-height: 1.6;
-    }
-    .features b { color: #bfdbfe; }
-    .footer { margin-top: 20px; font-size: 12px; color: #64748b; }
+    h1 { font-size: 22px; font-weight: 700; margin-bottom: 6px; color: #fff; }
+    h2 { font-size: 15px; font-weight: 700; color: #f8fafc; margin-bottom: 12px; display: flex; justify-content: space-between; align-items: center; }
+    p.desc { font-size: 13px; color: #94a3b8; margin-bottom: 18px; line-height: 1.5; }
+    .qr-box { background: #fff; padding: 14px; border-radius: 14px; display: inline-block; margin-bottom: 14px; }
+    .qr-box img { display: block; border-radius: 6px; }
+    .stats { display: grid; grid-template-columns: repeat(4, 1fr); gap: 10px; margin-bottom: 14px; }
+    .stat-box { background: rgba(15, 23, 42, 0.65); border: 1px solid rgba(255,255,255,0.06); border-radius: 12px; padding: 12px 8px; text-align: center; }
+    .stat-val { font-size: 20px; font-weight: 700; color: #fff; }
+    .stat-lbl { font-size: 11px; color: #94a3b8; margin-top: 2px; }
+    .chips { display: flex; flex-wrap: wrap; gap: 8px; justify-content: center; margin-top: 10px; }
+    .chip { font-size: 11px; padding: 4px 10px; border-radius: 999px; background: rgba(15, 23, 42, 0.7); border: 1px solid rgba(255,255,255,0.08); color: #cbd5e1; }
+    .chip-on { border-color: rgba(74, 222, 128, 0.35); color: #86efac; }
+    .list-row { background: rgba(15, 23, 42, 0.55); border: 1px solid rgba(255,255,255,0.05); border-radius: 10px; padding: 10px 12px; margin-bottom: 8px; text-align: left; }
+    .list-main { font-size: 13px; color: #f8fafc; display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+    .list-sub { font-size: 12px; color: #94a3b8; margin-top: 4px; line-height: 1.4; }
+    .list-meta { font-size: 11px; color: #64748b; margin-top: 4px; }
+    .pct { margin-left: auto; font-size: 11px; font-weight: 600; color: #93c5fd; }
+    .pill { font-size: 10px; font-weight: 600; padding: 2px 7px; border-radius: 999px; }
+    .pill-blue { background: rgba(59, 130, 246, 0.2); color: #93c5fd; }
+    .pill-green { background: rgba(34, 197, 94, 0.2); color: #86efac; }
+    .pill-red { background: rgba(239, 68, 68, 0.2); color: #fca5a5; }
+    .pill-amber { background: rgba(245, 158, 11, 0.2); color: #fcd34d; }
+    .empty-note { font-size: 12px; color: #94a3b8; padding: 14px; text-align: center; background: rgba(15, 23, 42, 0.4); border-radius: 10px; }
+    .btn-link { display: inline-block; margin-top: 10px; font-size: 12px; color: #60a5fa; text-decoration: none; font-weight: 600; }
+    .features { margin-top: 16px; text-align: left; background: rgba(59, 130, 246, 0.08); border: 1px solid rgba(59, 130, 246, 0.2); border-radius: 12px; padding: 12px 14px; font-size: 12px; color: #93c5fd; line-height: 1.7; }
+    .footer { margin-top: 18px; text-align: center; font-size: 12px; color: #64748b; }
   </style>
 </head>
 <body>
-  <div class="card">
-    ${isConnected ? `
-      <div class="badge badge-online">
-        <span class="badge-dot"></span> WhatsApp Aktif & Siap 24/7
+  <div class="wrap">
+    <div class="card hero">
+      ${isConnected ? `
+        <div class="badge badge-online"><span class="badge-dot"></span> WhatsApp Aktif & Siap 24/7</div>
+        <h1>Bot Zoom & B15M AI Dashboard</h1>
+        <p class="desc">Akun: <b>${escapeHtml(connectedUser || 'Terhubung')}</b> • Uptime: <b>${Math.floor(process.uptime() / 60)} menit</b> • Auto-refresh ${refreshInterval}s</p>
+        <div class="chips">
+          <span class="chip chip-on">✅ Zoom API</span>
+          <span class="chip ${isGoogleConfigured() ? 'chip-on' : ''}">${isGoogleConfigured() ? '✅' : '⚪'} Google Meet / Drive / Sheets</span>
+          <span class="chip ${isGeminiEnabled() ? 'chip-on' : ''}">${isGeminiEnabled() ? '✅' : '⚪'} Gemini AI</span>
+          <span class="chip ${isSupabaseConfigured() ? 'chip-on' : ''}">${isSupabaseConfigured() ? '✅' : '⚪'} Supabase Cloud Sync</span>
+        </div>
+      ` : isWaitingQr ? `
+        <div class="badge badge-waiting"><span class="badge-dot"></span> Menunggu Scan WhatsApp</div>
+        <h1>Scan QR Code WhatsApp</h1>
+        <p class="desc">Buka WhatsApp di HP Anda &gt; Perangkat Tertaut &gt; Tautkan Perangkat</p>
+        <div class="qr-box">
+          <img src="https://api.qrserver.com/v1/create-qr-code/?size=260x260&margin=4&data=${encodeURIComponent(latestQr)}" alt="QR Code" width="260" height="260" />
+        </div>
+        <p style="font-size: 12px; color: #94a3b8;">Halaman otomatis merefresh setiap 5 detik</p>
+      ` : `
+        <div class="badge badge-waiting"><span class="badge-dot"></span> Menghubungkan Server...</div>
+        <h1>Memulai Layanan Bot</h1>
+        <p class="desc">Sedang menginisialisasi WhatsApp Baileys, Zoom API, dan sinkronisasi arsip...</p>
+      `}
+    </div>
+
+    <div class="grid">
+      <div class="card">
+        <h2>📅 Jadwal Meeting Aktif <span class="pill pill-blue">${activeCount} Meeting</span></h2>
+        ${meetingsRowsHtml}
+        <div class="features">
+          <b>💡 Perintah Cepat WhatsApp:</b><br>
+          • "buatkan zoom jam 10 topik evaluasi" / "buatkan gmeet sekarang"<br>
+          • "cek zoom live" • "kapan zoom kosong hari ini?" • "zoom gratisan"<br>
+          • "notula excel" • "rekap b15m kemarin" • "notula excel tanggal 10 des"<br>
+          • "meeting tadi bahas apa &amp; follow up sekarang apa?"<br>
+          • "update RPK &amp; SPP done" • "progres Kasumi 75%"
+        </div>
       </div>
-      <h1>Bot Zoom AI Online</h1>
-      <p class="desc">Sistem bot aktif di cloud dan siap melayani permintaan meeting serta rekaman otomatis.</p>
-      <div class="info-list">
-        <div class="info-item"><span class="info-label">Akun WhatsApp:</span><span class="info-val">${connectedUser || 'Terhubung'}</span></div>
-        <div class="info-item"><span class="info-label">Jadwal Aktif:</span><span class="info-val">${activeCount} Meeting</span></div>
-        <div class="info-item"><span class="info-label">Auto Cloud Recording:</span><span class="info-val" style="color: #4ade80;">Aktif</span></div>
-        <div class="info-item"><span class="info-label">Server Uptime:</span><span class="info-val">${Math.floor(process.uptime() / 60)} menit</span></div>
+
+      <div class="card">
+        <h2>📋 Pelacak Tindak Lanjut B15M <span class="pill pill-green">${escapeHtml(latestB15M?.dateWib || 'Belum Ada')}</span></h2>
+        <div class="stats">
+          <div class="stat-box"><div class="stat-val">${totalItems}</div><div class="stat-lbl">Total</div></div>
+          <div class="stat-box"><div class="stat-val" style="color:#fca5a5;">${urgentItems}</div><div class="stat-lbl">Urgent/High</div></div>
+          <div class="stat-box"><div class="stat-val" style="color:#86efac;">${doneItems}</div><div class="stat-lbl">Selesai</div></div>
+          <div class="stat-box"><div class="stat-val">${Math.max(0, totalItems - doneItems)}</div><div class="stat-lbl">Pending</div></div>
+        </div>
+        ${b15mRowsHtml}
+        ${masterSheetUrl ? `<a class="btn-link" href="${escapeHtml(masterSheetUrl)}" target="_blank" rel="noopener">📊 Buka Google Sheets Master B15M →</a>` : ''}
       </div>
-      <div class="features">
-        <b>💡 Contoh Perintah WhatsApp:</b><br>
-        • "buatkan link zoom sekarang untuk rapat jangan lupa di rekam"<br>
-        • "cek jadwal zoom"<br>
-        • "rekam" (ketika meeting berlangsung)<br>
-        • "end boy" (otomatis menghentikan meeting yang sedang berlangsung)
-      </div>
-    ` : isWaitingQr ? `
-      <div class="badge badge-waiting">
-        <span class="badge-dot"></span> Menunggu Scan WhatsApp
-      </div>
-      <h1>Scan QR Code WhatsApp</h1>
-      <p class="desc">Buka WhatsApp di HP Anda &gt; Menu Titik Tiga / Pengaturan &gt; Perangkat Tertaut &gt; Tautkan Perangkat</p>
-      <div class="qr-box">
-        <img src="https://api.qrserver.com/v1/create-qr-code/?size=260x260&margin=4&data=${encodeURIComponent(latestQr)}" alt="QR Code" width="260" height="260" />
-      </div>
-      <p style="font-size: 12px; color: #94a3b8;">Halaman otomatis merefresh setiap 5 detik</p>
-    ` : `
-      <div class="badge badge-waiting">
-        <span class="badge-dot"></span> Menghubungkan Server...
-      </div>
-      <h1>Memulai Layanan Bot</h1>
-      <p class="desc">Sedang menginisialisasi modul WhatsApp Baileys dan koneksi Zoom API. Mohon tunggu beberapa detik...</p>
-      <div style="padding: 24px 0; font-size: 28px;">⏳</div>
-      <p style="font-size: 12px; color: #94a3b8;">Halaman akan merefresh otomatis</p>
-    `}
-    <div class="footer">Zoom AI Bot • Railway Cloud Deployment</div>
+    </div>
+
+    <div class="footer">Zoom & B15M AI Bot • Seven Oceans • Cloud Deployment</div>
   </div>
 </body>
 </html>`;
@@ -1732,7 +1901,13 @@ async function startBot() {
       console.log('   Nomor Anda sekarang siap menerima perintah jadwal meeting Zoom.');
       console.log('============================================================\n');
 
-      // Sinkronisasi jadwal dengan server Zoom saat bot terhubung
+      // Sinkronisasi storage cloud (Supabase) & jadwal Zoom saat bot terhubung
+      try {
+        await hydrateStorageFromSupabase();
+      } catch (hydErr) {
+        console.warn('⚠️ Gagal hydrate Supabase awal:', hydErr.message);
+      }
+
       try {
         await syncMeetingsWithZoom();
       } catch (syncErr) {
@@ -2378,7 +2553,7 @@ async function startBot() {
       // -----------------------------------------------------------------------
       const summaryCmd = parseSummaryCommand(cleanText);
       if (summaryCmd) {
-        console.log(`\n📊 [Perintah Rekap/Summary Masuk] Dari: ${senderName} (${remoteJid}): "${cleanText}" (isB15M: ${Boolean(summaryCmd.isB15M)}, wantsToday: ${Boolean(summaryCmd.wantsToday)})`);
+        console.log(`\n📊 [Perintah Rekap/Summary Masuk] Dari: ${senderName} (${remoteJid}): "${cleanText}" (isB15M: ${Boolean(summaryCmd.isB15M)}, targetDate: ${summaryCmd.targetDateStr || '-'})`);
         try {
           await sock.readMessages([msg.key]);
 
@@ -2386,7 +2561,70 @@ async function startBot() {
           const isB15M = Boolean(summaryCmd.isB15M);
           const wantsExcel = Boolean(summaryCmd.wantsExcel);
           const wantsToday = Boolean(summaryCmd.wantsToday);
+          const targetDateStr = summaryCmd.targetDateStr || null;
           const todayWibStr = formatB15MFileDate(new Date());
+
+          // 1. Jika user meminta tanggal spesifik (mis. "rekap b15m kemarin" atau "notula excel tanggal 10 des")
+          if (targetDateStr && !targetMeetingId) {
+            const archivedForDate = getMeetingArchives(60, { dateWib: targetDateStr });
+            const matchedArch = archivedForDate.find(a => a.isB15M) || archivedForDate[0];
+
+            if (matchedArch && (isB15M || matchedArch.isB15M || wantsExcel)) {
+              const archDate = matchedArch.startTime ? parseToDate(matchedArch.startTime) : parseToDate(`${targetDateStr}T08:00:00+07:00`);
+              const archParticipants = (matchedArch.participants || []).map(p => typeof p === 'string' ? { name: p } : p);
+              const archItems = Array.isArray(matchedArch.actionItems) && matchedArch.actionItems.length > 0
+                ? matchedArch.actionItems
+                : getDefaultB15MActionItems();
+              const archRange = formatMeetingRange(matchedArch.startTime || archDate, matchedArch.endTime || null);
+              const archDur = formatDurationHuman(matchedArch.duration || 30);
+              const archTitle = matchedArch.topic || 'B15M - Fleet & Operations Sync';
+
+              await sock.sendMessage(remoteJid, {
+                text: `⏳ Mengambil arsip Notula & Excel B15M untuk tanggal *${formatB15MDate(archDate)}*, mohon tunggu sebentar...`
+              }, { quoted: msg });
+
+              const b15mMsg = formatB15MWhatsAppMessage({
+                meetingDate: archDate,
+                timeRange: archRange,
+                durationText: archDur,
+                facilitator: 'Wajdi Hariyadi',
+                meetingTitle: archTitle,
+                actionItems: archItems,
+                actualParticipants: archParticipants
+              });
+              await sock.sendMessage(remoteJid, { text: b15mMsg });
+
+              const excelBuffer = await generateB15MExcelBuffer({
+                meetingDate: archDate,
+                timeRange: archRange,
+                facilitator: 'Wajdi Hariyadi',
+                meetingTitle: archTitle,
+                actionItems: archItems,
+                actualParticipants: archParticipants,
+                previousArchives: getMeetingArchives(10).filter(a => a.dateWib !== targetDateStr)
+              });
+              await sock.sendMessage(remoteJid, {
+                document: Buffer.from(excelBuffer),
+                mimetype: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+                fileName: `Notula_B15M_${targetDateStr}.xlsx`
+              });
+              continue;
+            }
+
+            // Jika belum ada di arsip lokal, cari di riwayat Zoom API (hingga 30 rapat terakhir)
+            const recent30 = await getRecentEndedMeetings(30);
+            const dateEnded = recent30.filter(m => m.startTime && formatB15MFileDate(m.startTime) === targetDateStr);
+            const picked = dateEnded.find(m => isB15MMeeting(m, m.topic, m.startTime)) || dateEnded[0];
+            if (picked) {
+              targetMeetingId = picked.id;
+            } else {
+              const targetDateLabel = formatB15MDate(parseToDate(`${targetDateStr}T08:00:00+07:00`));
+              await sock.sendMessage(remoteJid, {
+                text: `Mohon maaf Bapak/Ibu, tidak ditemukan data rapat atau arsip notula untuk tanggal *${targetDateLabel}* (${targetDateStr}).`
+              }, { quoted: msg });
+              continue;
+            }
+          }
 
           if (isB15M && !targetMeetingId) {
             const recent = await getRecentEndedMeetings(15);
@@ -2917,4 +3155,7 @@ function launchBotWithRetry() {
   });
 }
 
-launchBotWithRetry();
+// Hydrate data dari Supabase (jika dikonfigurasi) lalu jalankan Bot
+hydrateStorageFromSupabase().catch(() => {}).finally(() => {
+  launchBotWithRetry();
+});

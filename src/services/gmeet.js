@@ -712,3 +712,131 @@ export async function uploadB15MExcelToGoogleDrive({
   }
 }
 
+/**
+ * Menyinkronkan Notula & Pelacak Tindak Lanjut B15M ke 1 dokumen Google Sheets Master
+ * yang otomatis menambah/memperbarui tab per tanggal (contoh: "14 Des", "15 Des").
+ * Membutuhkan scope `spreadsheets` (dan `drive.file`) dari `setup-google.js`.
+ *
+ * @param {object} params
+ * @returns {Promise<{ spreadsheetId: string, sheetName: string, spreadsheetUrl: string }|null>}
+ */
+export async function syncB15MToGoogleSheetsMaster({
+  spreadsheetId = process.env.GOOGLE_SHEETS_B15M_ID || '',
+  sheetName = 'B15M',
+  formattedDate = '',
+  timeRange = '08:00 - 08:30 WIB',
+  facilitator = 'Wajdi Hariyadi',
+  meetingTitle = 'B15M - Fleet & Operations Sync',
+  attendance = {},
+  actionItems = []
+} = {}) {
+  if (!isGoogleConfigured()) return null;
+
+  try {
+    const accessToken = await getGoogleAccessToken();
+    let targetId = String(spreadsheetId || '').trim();
+
+    // 1. Jika belum ada Spreadsheet Master ID, buat baru secara otomatis
+    if (!targetId) {
+      const createRes = await fetch('https://sheets.googleapis.com/v4/spreadsheets', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${accessToken}`,
+          'Content-Type': 'application/json'
+        },
+        body: JSON.stringify({
+          properties: { title: 'Master Notula & Pelacak B15M - Seven Oceans' },
+          sheets: [{ properties: { title: sheetName } }]
+        })
+      });
+      if (!createRes.ok) return null;
+      const created = await createRes.json();
+      targetId = created.spreadsheetId;
+      if (!targetId) return null;
+    } else {
+      // 2. Cek apakah tab dengan nama sheetName sudah ada; jika belum, tambahkan tab baru di posisi paling depan (index 0)
+      const metaRes = await fetch(`https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(targetId)}?fields=sheets.properties.title`, {
+        headers: { Authorization: `Bearer ${accessToken}` }
+      });
+      if (!metaRes.ok) return null;
+      const meta = await metaRes.json();
+      const existingTitles = (meta.sheets || []).map(s => s.properties?.title);
+
+      if (!existingTitles.includes(sheetName)) {
+        await fetch(`https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(targetId)}:batchUpdate`, {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${accessToken}`,
+            'Content-Type': 'application/json'
+          },
+          body: JSON.stringify({
+            requests: [{ addSheet: { properties: { title: sheetName, index: 0 } } }]
+          })
+        });
+      }
+    }
+
+    // 3. Susun baris data terstruktur untuk ditulis ke tab tanggal hari ini
+    const totalItems = actionItems.length;
+    const urgentCount = actionItems.filter(i => /urgent|high/i.test(i.prioritas || '')).length;
+    const doneCount = actionItems.filter(i => Number(i.progres) >= 1 || /done|selesai|100%/i.test(i.status || '')).length;
+
+    const values = [
+      ['NOTULA RAPAT & PELACAK TINDAK LANJUT B15M - SEVEN OCEANS'],
+      ['Hari & Tanggal', formattedDate, 'Waktu', timeRange, 'Lokasi', 'Online Zoom Meeting'],
+      ['Fasilitator', facilitator, 'Meeting Title', meetingTitle, 'Sifat Rapat', 'Internal Operasional'],
+      [],
+      ['DAFTAR HADIR & ABSENSI TIM'],
+      ['SSS', attendance.SSS || '-'],
+      ['SOSM', attendance.SOSM || '-'],
+      ['SOPAL', attendance.SOPAL || '-'],
+      ['PBS', attendance.PBS || '-'],
+      ['SOTS', attendance.SOTS || '-'],
+      ['Corporate', attendance.Corporate || '-'],
+      [],
+      ['RINGKASAN METRIK', `Total: ${totalItems} Items`, `Urgent/High: ${urgentCount} Items`, `Selesai (100%): ${doneCount} Items`],
+      [],
+      ['Status', 'Prioritas', 'Target / Deadline', 'Kapal / Proyek', 'Isu & Rangkuman Pembahasan Rapat', 'PIC / Tim', 'Progres', 'Departemen']
+    ];
+
+    for (const item of actionItems) {
+      const pct = Math.round((Number(item.progres) || 0) * 100);
+      values.push([
+        item.status || 'On Progress',
+        item.prioritas || 'Medium',
+        item.target_deadline || 'MONITOR',
+        item.kapal_proyek || '-',
+        item.isu_rangkuman || '',
+        item.pic || '-',
+        `${pct}%`,
+        item.departemen || ''
+      ]);
+    }
+
+    const safeRange = `'${sheetName.replace(/'/g, "''")}'!A1`;
+    await fetch(`https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(targetId)}/values/${encodeURIComponent(`'${sheetName.replace(/'/g, "''")}'!A1:H200`)}:clear`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${accessToken}` }
+    });
+
+    const writeRes = await fetch(`https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(targetId)}/values/${encodeURIComponent(safeRange)}?valueInputOption=USER_ENTERED`, {
+      method: 'PUT',
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+        'Content-Type': 'application/json'
+      },
+      body: JSON.stringify({ values })
+    });
+
+    if (!writeRes.ok) return null;
+
+    return {
+      spreadsheetId: targetId,
+      sheetName,
+      spreadsheetUrl: `https://docs.google.com/spreadsheets/d/${targetId}/edit`
+    };
+  } catch (err) {
+    return null;
+  }
+}
+
