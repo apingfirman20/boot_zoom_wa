@@ -11,7 +11,7 @@
 const TABLE_NAME = process.env.SUPABASE_KV_TABLE || 'bot_kv_store';
 
 function getSupabaseConfig() {
-  const url = (process.env.SUPABASE_URL || '').trim().replace(/\/+$/, '');
+  const url = (process.env.SUPABASE_URL || '').trim().replace(/\/+$/, '').replace(/\/rest\/v1$/i, '');
   const key = (process.env.SUPABASE_SERVICE_ROLE_KEY || process.env.SUPABASE_KEY || process.env.SUPABASE_ANON_KEY || '').trim();
   return { url, key };
 }
@@ -87,3 +87,4 @@ export async function supabaseSetKV(key, value) {
     return false;
   }
 }
+
